@@ -20,7 +20,13 @@ final class ThermalMonitor {
         )
     }
 
+    /// Posted by the system on an arbitrary thread.
     @objc private func thermalStateDidChange(_ notification: Notification) {
+        DispatchQueue.main.async { self.handleThermalState() }
+    }
+
+    private func handleThermalState() {
+        NotificationCenter.default.post(name: .thermalWarningDidChange, object: nil)
         let state = ProcessInfo.processInfo.thermalState
         switch state {
         case .critical:
@@ -28,7 +34,12 @@ final class ThermalMonitor {
                 KeepAwakeManager.shared.disableAll()
                 NotificationManager.shared.send(
                     title: "Critical Temperature",
-                    body: "Crackinate disabled keep-awake to protect your Mac."
+                    body: "Crackinate is turning keep-awake off to protect your Mac."
+                )
+            } else {
+                NotificationManager.shared.send(
+                    title: "Critical Temperature",
+                    body: "Your Mac is dangerously hot. Turn keep-awake off."
                 )
             }
         case .serious:
@@ -42,4 +53,8 @@ final class ThermalMonitor {
             break
         }
     }
+}
+
+extension Notification.Name {
+    static let thermalWarningDidChange = Notification.Name("CrackinateThermalWarningDidChange")
 }

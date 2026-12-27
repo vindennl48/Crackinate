@@ -11,15 +11,19 @@ Crackinate is a menu bar app that keeps your Mac awake. It prevents two things:
 
 ### Installation
 
-1. Download the latest `Crackinate.app`
-2. Drag it to your `/Applications` folder
-3. Open it — you'll see a bolt icon (⚡) in your menu bar
+Crackinate is built from source. From the project folder:
+
+```bash
+./scripts/install.sh
+```
+
+Then open Crackinate from `/Applications`. A sun icon (☀️) appears in your menu bar.
 
 ### First Launch
 
 When you first open Crackinate:
 
-- A bolt icon appears in the menu bar
+- A sun icon appears in the menu bar
 - The app is hidden from the Dock (menu bar only)
 - Click the icon to open the popover
 
@@ -76,7 +80,7 @@ Instead of "Forever," you can set a time limit:
 
 When the timer expires, Crackinate automatically turns off keep-awake and your Mac can sleep normally.
 
-The countdown appears in the popover and the menu bar icon changes to an hourglass (⏳).
+The countdown appears in the popover and the menu bar icon changes to an hourglass (⏳). You get a notification when keep-awake ends.
 
 ### Menu Bar Icon
 
@@ -89,16 +93,16 @@ The icon shows what Crackinate is doing:
 | 🌙 Moon | Lid-close prevention only |
 | ⚡ Bolt | Both modes active |
 | ⏳ Hourglass | Timer countdown in progress |
-| 🔥 Flame | Thermal warning — keep-awake disabled |
+| 🔥 Flame | Your Mac is hot — hover to see whether keep-awake is still on |
 
 ---
 
 ## Preferences
 
-Open Preferences from the popover (⚙️ gear icon) or `Cmd+,`.
+Open Preferences from the popover, or right-click the menu bar icon.
 
 ### General
-- **Launch at Login** — Start Crackinate automatically when you log in. Also auto-restarts if it crashes.
+- **Launch at Login** — Start Crackinate when you log in, and restart it if it crashes. Takes effect the next time you log in.
 
 ### Keep Awake
 - **Default Timer** — Which duration is selected by default in the popover.
@@ -108,7 +112,7 @@ Open Preferences from the popover (⚙️ gear icon) or `Cmd+,`.
 
 ### Safety
 - **Auto-disable on critical temperature** — If your Mac reaches dangerous temperatures, Crackinate automatically turns off all keep-awake modes. **Leave this ON.**
-- **Warn when enabling lid-close on battery** — Shows a confirmation before enabling lid-close prevention when running on battery power. **Recommended.**
+- **Warn when enabling lid-close on battery** — Asks before enabling lid-close prevention on battery, and notifies you if you unplug while it's on. **Recommended.**
 
 ---
 
@@ -122,7 +126,7 @@ Your Mac monitors its own temperature. Crackinate watches this and acts:
 |---|---|
 | Normal / Fair | Nothing — keep-awake works normally |
 | **Serious** | Notification: "Your Mac is getting hot. Consider disabling." |
-| **Critical** | **All keep-awake modes force-disabled.** Critical alert shown. |
+| **Critical** | **All keep-awake modes turned off**, with a notification. |
 
 This is a hard safety net to prevent hardware damage. You can disable auto-disable in Settings → Safety, but it's not recommended.
 
@@ -130,41 +134,45 @@ This is a hard safety net to prevent hardware damage. You can disable auto-disab
 
 When you try to enable lid-close prevention on battery power, Crackinate warns you that it will drain your battery quickly. You must confirm before it enables.
 
-If AC power is lost while lid-close prevention is active, you'll get a notification.
+If you unplug while lid-close prevention is on, you'll get a notification. Both warnings follow the battery setting in Settings → Safety.
 
 ### Safe Quit
 
-- **Quitting** (Cmd+Q or menu → Quit) releases all assertions and resets sleep settings
-- **Crashing** — the Launch at Login feature auto-restarts the app
+- **Quitting** releases all assertions and turns normal sleep back on
+- **Crashing** — with Launch at Login on, the app restarts and picks up a timed session where it left off
+- **If sleep can't be turned back on**, the toggle stays ON, you get a notification, and Crackinate keeps trying
 
 ---
 
 ## Uninstalling
 
-To completely remove Crackinate:
+From the project folder:
 
-1. Quit Crackinate from the menu or popover
-2. Drag `Crackinate.app` to the Trash
-3. If you set up lid-close prevention, remove the sudoers file:
-   ```bash
-   sudo rm /etc/sudoers.d/crackinate
-   ```
-4. Remove the LaunchAgent:
-   ```bash
-   rm ~/Library/LaunchAgents/com.crackinate.app.plist
-   ```
-5. Clear UserDefaults (optional):
-   ```bash
-   defaults delete com.crackinate.app
-   ```
+```bash
+./scripts/uninstall.sh
+```
+
+This turns normal sleep back on before removing anything. If you remove Crackinate by hand, quit it
+first, then check that sleep is back on:
+
+```bash
+pmset -g live | grep SleepDisabled
+```
+
+If that shows `1`, run:
+
+```bash
+sudo pmset -a disablesleep 0
+```
 
 ---
 
 ## Troubleshooting
 
-### "Crackinate is damaged and can't be opened"
+### My Mac won't sleep
 
-Right-click the app → Open, then click Open in the dialog. This bypasses Gatekeeper for unsigned apps.
+Check that both toggles are off. If your Mac still stays awake with the lid closed, run
+`pmset -g live | grep SleepDisabled`. If it shows `1`, run `sudo pmset -a disablesleep 0`.
 
 ### Lid-close toggle won't stay ON
 
@@ -172,17 +180,11 @@ You need to complete the one-time admin setup. When you toggle it ON, Crackinate
 - You have admin privileges on this Mac
 - No other app is blocking the alert
 
-### Two icons in the menu bar
-
-This happens if you re-enable "Launch at Login" while Crackinate is already running. Quit both instances and restart — the single-instance guard will prevent duplicates.
-
-### Settings window is behind other windows
-
-The settings window should come to the front automatically. If it doesn't, click the Crackinate icon in the menu bar first to bring the app to the foreground.
-
 ---
 
 ## Keyboard Shortcuts
 
+These work while a Crackinate window is in front:
+
 - **Cmd+,** — Open Preferences
-- **Cmd+Q** — Quit (releases all keep-awake and resets sleep settings)
+- **Cmd+Q** — Quit

@@ -54,53 +54,33 @@ final class CLIParseDurationTests: XCTestCase {
     }
 }
 
-final class CLISetupHintsTests: XCTestCase {
+final class CLIStatusTests: XCTestCase {
 
-    /// Capture printed output for verification.
-    private func captureOutput(_ block: () -> Void) -> String {
-        let pipe = Pipe()
-        let orig = dup(STDOUT_FILENO)
-        dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
-        pipe.fileHandleForWriting.closeFile()
-        block()
-        fflush(stdout)
-        dup2(orig, STDOUT_FILENO)
-        close(orig)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8) ?? ""
+    func testReplyParsing() {
+        let status = AppStatus(userInfo: ["status": "Screen awake", "screen": true, "lid": false, "timer": true])
+        XCTAssertEqual(status, AppStatus(text: "Screen awake", screen: true, timer: true))
+        XCTAssertNil(AppStatus(userInfo: nil))
+        XCTAssertNil(AppStatus(userInfo: ["screen": true]))
     }
 
-    func testShowSetupHints_AppNotRunning() {
-        let output = captureOutput {
-            showSetupHints(from: "")
-        }
-        XCTAssertTrue(output.contains("Could not reach Crackinate app"))
-        XCTAssertTrue(output.contains("is it running?"))
+    func testExpectationChecksOnlyWhatIsSet() {
+        let screenOnly = AppStatus(text: "", screen: true)
+        XCTAssertTrue(Expectation(screen: true).isMet(by: screenOnly))
+        XCTAssertFalse(Expectation(screen: true, lid: true).isMet(by: screenOnly))
+        XCTAssertFalse(Expectation(timer: true).isMet(by: screenOnly))
     }
 
-    func testShowSetupHints_LidActive() {
-        let output = captureOutput {
-            showSetupHints(from: "Lid-close prevention active | Timer: 14:00 remaining")
-        }
-        // No hint should be printed when lid is active
-        XCTAssertFalse(output.contains("⚠"))
+    func testFailureMessageExplainsLidErrors() {
+        let status = AppStatus(text: "Screen awake", screen: true, lidError: "no root")
+        let message = failureMessage(expected: Expectation(screen: true, lid: true), actual: status)
+        XCTAssertTrue(message.contains("no root"))
+        XCTAssertTrue(message.contains("one-time setup"))
     }
 
-    func testShowSetupHints_LidNotActive() {
-        let output = captureOutput {
-            showSetupHints(from: "Screen awake")
-        }
-        XCTAssertTrue(output.contains("Lid-close sleep prevention not active"))
-        XCTAssertTrue(output.contains("complete one-time setup"))
-    }
-
-    func testShowSetupHints_Inactive() {
-        // When status is "Inactive" but not empty, it means the app responded
-        // but lid is not active. Should show the setup hint.
-        let output = captureOutput {
-            showSetupHints(from: "Inactive")
-        }
-        XCTAssertTrue(output.contains("Lid-close sleep prevention not active"))
+    func testFailureMessageIgnoresUnrelatedLidErrors() {
+        let status = AppStatus(text: "Inactive", lidError: "no root")
+        let message = failureMessage(expected: Expectation(screen: true), actual: status)
+        XCTAssertFalse(message.contains("no root"))
     }
 }
 

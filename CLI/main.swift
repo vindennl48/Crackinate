@@ -1,87 +1,51 @@
 import Foundation
 
-// MARK: - Main
-
-let args = CommandLine.arguments.dropFirst()
+let args = Array(CommandLine.arguments.dropFirst())
 
 guard let command = args.first else {
     printUsage()
     exit(1)
 }
+let argument = args.dropFirst().first
 
 switch command {
 case "--help", "help", "-h":
     printUsage()
-    exit(0)
 
 case "activate":
-    postNotification(notificationActivate)
-    let status = getStatus()
-    print("Activated keep-awake (screen + lid)")
-    showSetupHints(from: status)
+    perform(notificationActivate, expecting: Expectation(screen: true, lid: true, timer: false))
 
 case "deactivate":
-    postNotification(notificationDeactivate)
-    print("Deactivated keep-awake")
+    perform(notificationDeactivate, expecting: Expectation(screen: false, lid: false))
 
 case "screen":
-    guard let sub = args.dropFirst().first else {
-        print("Usage: crackinate screen on|off")
-        exit(1)
-    }
-    switch sub {
-    case "on":  postNotification(notificationScreenOn);  print("Screen awake enabled")
-    case "off": postNotification(notificationScreenOff); print("Screen awake disabled")
-    default:
-        print("Usage: crackinate screen on|off")
-        exit(1)
+    switch argument {
+    case "on":  perform(notificationScreenOn, expecting: Expectation(screen: true))
+    case "off": perform(notificationScreenOff, expecting: Expectation(screen: false))
+    default:    fail("Usage: crackinate screen on|off")
     }
 
 case "lid":
-    guard let sub = args.dropFirst().first else {
-        print("Usage: crackinate lid on|off")
-        exit(1)
-    }
-    switch sub {
-    case "on":
-        postNotification(notificationLidOn)
-        print("Lid-close prevention enabled")
-        let status = getStatus()
-        showSetupHints(from: status)
-    case "off": postNotification(notificationLidOff); print("Lid-close prevention disabled")
-    default:
-        print("Usage: crackinate lid on|off")
-        exit(1)
+    switch argument {
+    case "on":  perform(notificationLidOn, expecting: Expectation(lid: true))
+    case "off": perform(notificationLidOff, expecting: Expectation(lid: false))
+    default:    fail("Usage: crackinate lid on|off")
     }
 
 case "status":
-    let statusLine = getStatus()
-    if statusLine.isEmpty {
-        print("Crackinate: could not reach app (is it running?)")
-    } else {
-        print(statusLine)
-    }
+    guard let status = getStatus() else { fail("Could not reach Crackinate. Is it running?") }
+    print(status.text)
 
 case "timer":
-    guard let durationStr = args.dropFirst().first else {
-        print("Usage: crackinate timer 5m|15m|30m|1h|2h")
-        exit(1)
+    guard let argument, let seconds = parseDuration(argument) else {
+        fail("Usage: crackinate timer 5m|15m|30m|1h|2h|forever")
     }
-    guard let seconds = parseDuration(durationStr) else {
-        print("Invalid duration: \(durationStr). Use 5m, 15m, 30m, 1h, or 2h.")
-        exit(1)
-    }
-    postNotification(notificationActivate)
-    DistributedNotificationCenter.default().postNotificationName(
-        NSNotification.Name(notificationTimer),
-        object: nil,
+    perform(
+        notificationTimer,
         userInfo: ["duration": seconds],
-        deliverImmediately: true
+        expecting: Expectation(screen: true, lid: true, timer: seconds > 0)
     )
-    print("Activated keep-awake with \(durationStr) timer")
 
 default:
-    print("Unknown command: \(command)")
-    printUsage()
-    exit(1)
+    fail("Unknown command: \(command). Run 'crackinate --help' for usage.")
 }

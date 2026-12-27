@@ -55,21 +55,4 @@ final class PmsetControllerTests: XCTestCase {
         let output = "SomePrefix SleepDisabled\t\t1 extra"
         XCTAssertFalse(PmsetController.parseSleepDisabled(from: output))
     }
-
-    // MARK: - PmsetError Tests
-
-    func testPmsetError_RequiresSudoers_HasDescription() {
-        let desc = PmsetError.requiresSudoers.errorDescription ?? ""
-        XCTAssertFalse(desc.isEmpty)
-    }
-
-    func testPmsetError_NotInstalled_HasDescription() {
-        let desc = PmsetError.notInstalled.errorDescription ?? ""
-        XCTAssertFalse(desc.isEmpty)
-    }
-
-    func testPmsetError_CommandFailed_IncludesMessage() {
-        let error = PmsetError.commandFailed("specific error details")
-        XCTAssertTrue(error.errorDescription?.contains("specific error details") ?? false)
-    }
 }

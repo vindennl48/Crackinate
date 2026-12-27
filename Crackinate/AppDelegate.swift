@@ -6,75 +6,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
+    private var settingsWindow: NSWindow?
+    private var signalSources: [DispatchSourceSignal] = []
 
     // MARK: - NSApplicationDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Single-instance guard: if another copy is already running, exit.
-        guard isOnlyInstance else {
-            print("[Crackinate] Another instance is already running — exiting.")
-            NSApp.terminate(nil)
-            return
+        // Exit before touching any shared state. Status 0, so launchd doesn't restart this copy.
+        guard InstanceLock.shared.acquire() else {
+            print("[Crackinate] Another copy is already running — exiting.")
+            exit(0)
         }
 
         NSApp.setActivationPolicy(.accessory)
+        installTerminationSignalHandlers()
 
-        // Perform state restoration (check pmset state, reconcile settings)
-        KeepAwakeManager.shared.performStateRestoration()
+        let manager = KeepAwakeManager.shared
+        manager.onSessionExpired = {
+            NotificationManager.shared.send(
+                title: "Keep-awake ended",
+                body: "Your Mac can now sleep normally."
+            )
+        }
+        manager.onDisableFailed = { error in
+            NotificationManager.shared.send(
+                title: "Your Mac still won't sleep",
+                body: "Crackinate couldn't turn off lid-close prevention and will keep trying. \(error.localizedDescription)"
+            )
+        }
 
         setupStatusItem()
         setupPopover()
-
-        // Clean up keep-awake state on quit
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(cleanupOnTerminate),
-            name: NSApplication.willTerminateNotification,
-            object: nil
-        )
-
-        // Observe state changes for icon updates
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(updateIcon),
-            name: .screenAwakeDidChange,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(updateIcon),
-            name: .lidClosePreventionDidChange,
-            object: nil
-        )
-
-        // Listen for CLI commands via distributed notifications
-        setupCLIListener()
-
-        // Request notification permissions early
+        observeStateChanges()
         NotificationManager.shared.requestPermission()
 
-        // Begin monitoring systems
+        let restoration = manager.performStateRestoration()
+
+        setupCLIListener()
         ThermalMonitor.shared.startMonitoring()
         PowerMonitor.shared.startMonitoring()
+        DisplayDimmer.shared.captureBuiltInDisplay()
         LidDetector.shared.startPolling()
 
-        // Wire lid state changes to display dimming (if enabled in Settings)
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(lidStateDidChange(_:)),
-            name: .lidStateDidChange,
-            object: nil
-        )
+        LaunchAgentManager.shared.repairPathIfNeeded()
+        LaunchAgentManager.shared.removeLegacyLoginItem()
 
-        // Validate/update LaunchAgent path in case app was moved
-        LaunchAgentManager.shared.validateLaunchAgentPath()
-
-        // Mark first launch date if not set
         if PersistenceManager.shared.firstLaunchDate == nil {
             PersistenceManager.shared.firstLaunchDate = Date()
         }
+        if restoration == .disabledElsewhere {
+            DispatchQueue.main.async { self.offerToRestoreSleep() }
+        }
+    }
 
-        print("[Crackinate] App launched successfully")
+    private func observeStateChanges() {
+        let center = NotificationCenter.default
+        for name: Notification.Name in [
+            .screenAwakeDidChange, .lidClosePreventionDidChange, .thermalWarningDidChange,
+        ] {
+            center.addObserver(self, selector: #selector(updateIcon), name: name, object: nil)
+        }
+        center.addObserver(
+            self, selector: #selector(lidStateDidChange(_:)), name: .lidStateDidChange, object: nil)
+        center.addObserver(
+            self, selector: #selector(powerSourceDidChange), name: .powerSourceDidChange, object: nil)
+        center.addObserver(
+            self, selector: #selector(showSettings), name: .openSettingsRequested, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    /// Sleep was already disabled at launch and we have no record of doing it.
+    private func offerToRestoreSleep() {
+        let alert = NSAlert()
+        alert.messageText = "Sleep is turned off on this Mac"
+        alert.informativeText = "Something other than Crackinate's current settings disabled sleep, so your Mac will stay awake even with the lid closed.\n\nTurn normal sleep back on?"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Turn Sleep Back On")
+        alert.addButton(withTitle: "Leave As Is")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            KeepAwakeManager.shared.restoreNormalSleep()
+        }
     }
 
     // MARK: - Status Item
@@ -123,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(
             NSMenuItem(
                 title: "Preferences...",
-                action: #selector(openPreferences),
+                action: #selector(showSettings),
                 keyEquivalent: ","
             )
         )
@@ -131,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(
             NSMenuItem(
                 title: "Quit Crackinate",
-                action: #selector(cleanQuit),
+                action: #selector(quit),
                 keyEquivalent: "q"
             )
         )
@@ -152,46 +165,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Actions
 
-    @objc private func openPreferences() {
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+    /// One window for every entry point. AppKit can't open a SwiftUI Settings scene on macOS 14+.
+    @objc func showSettings() {
+        popover?.performClose(nil)
+        if settingsWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
+            window.title = "Crackinate Settings"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func cleanQuit() {
-        KeepAwakeManager.shared.disableAll()
+    @objc private func quit() {
         NSApp.terminate(nil)
     }
 
     // MARK: - Lifecycle
 
-    @objc private func cleanupOnTerminate() {
-        KeepAwakeManager.shared.disableAll()
-    }
-
     func applicationWillTerminate(_ notification: Notification) {
-        KeepAwakeManager.shared.disableAll()
+        DisplayDimmer.shared.restore()
+        KeepAwakeManager.shared.shutDown()
     }
 
-    // MARK: - Lid State → Display Dimming
-
-    @objc private func lidStateDidChange(_ notification: Notification) {
-        guard PersistenceManager.shared.dimDisplayWhenLidClosed else { return }
-        guard let isClosed = notification.object as? NSNumber else { return }
-
-        if isClosed.boolValue {
-            DisplayDimmer.shared.dim()
-        } else {
-            DisplayDimmer.shared.restore()
+    /// `kill`, `pkill` and launchd send SIGTERM, which would otherwise skip cleanup.
+    private func installTerminationSignalHandlers() {
+        signalSources = [SIGTERM, SIGINT].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            return source
         }
     }
 
-    // MARK: - Single Instance
+    // MARK: - System Events
 
-    /// Returns true if this is the only running instance of Crackinate.
-    private var isOnlyInstance: Bool {
-        let bundleID = Bundle.main.bundleIdentifier ?? Constants.bundleIdentifier
-        let instances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-        let count = instances.filter { $0.activationPolicy == .accessory || $0.activationPolicy == .regular }.count
-        return count <= 1
+    @objc private func didWake() {
+        TimerManager.shared.expireOverdue()
+    }
+
+    @objc private func powerSourceDidChange() {
+        guard !PowerMonitor.shared.isOnACPower,
+              PersistenceManager.shared.warnOnBatteryLidClosed,
+              KeepAwakeManager.shared.isLidClosePreventionActive else { return }
+        NotificationManager.shared.send(
+            title: "Switched to battery",
+            body: "Lid-close prevention is still on and will drain your battery."
+        )
+    }
+
+    @objc private func lidStateDidChange(_ notification: Notification) {
+        guard let isClosed = (notification.object as? NSNumber)?.boolValue else { return }
+        if isClosed {
+            if PersistenceManager.shared.dimDisplayWhenLidClosed, KeepAwakeManager.shared.isAnyActive {
+                DisplayDimmer.shared.dim()
+            }
+        } else {
+            // Always undo our own dimming, even if the setting changed while the lid was closed.
+            DisplayDimmer.shared.captureBuiltInDisplay()
+            DisplayDimmer.shared.restore()
+        }
     }
 
     // MARK: - CLI Commands
@@ -221,83 +258,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async {
             KeepAwakeManager.shared.enableScreenAwake()
             KeepAwakeManager.shared.enableLidClosePrevention()
-            self.updateIcon()
         }
     }
 
     @objc private func handleCLIDeactivate() {
-        DispatchQueue.main.async {
-            KeepAwakeManager.shared.disableAll()
-            self.updateIcon()
-        }
+        DispatchQueue.main.async { KeepAwakeManager.shared.disableAll() }
     }
 
     @objc private func handleCLIScreenOn() {
-        DispatchQueue.main.async {
-            KeepAwakeManager.shared.enableScreenAwake()
-            self.updateIcon()
-        }
+        DispatchQueue.main.async { KeepAwakeManager.shared.enableScreenAwake() }
     }
 
     @objc private func handleCLIScreenOff() {
-        DispatchQueue.main.async {
-            KeepAwakeManager.shared.disableScreenAwake()
-            self.updateIcon()
-        }
+        DispatchQueue.main.async { KeepAwakeManager.shared.disableScreenAwake() }
     }
 
     @objc private func handleCLILidOn() {
-        DispatchQueue.main.async {
-            KeepAwakeManager.shared.enableLidClosePrevention()
-            self.updateIcon()
-        }
+        DispatchQueue.main.async { KeepAwakeManager.shared.enableLidClosePrevention() }
     }
 
     @objc private func handleCLILidOff() {
+        DispatchQueue.main.async { KeepAwakeManager.shared.disableLidClosePrevention() }
+    }
+
+    /// `duration` is in seconds; 0 means no time limit.
+    @objc private func handleCLITimer(_ notification: Notification) {
+        guard let seconds = notification.userInfo?["duration"] as? Int, seconds >= 0 else { return }
+        let duration: TimeInterval? = seconds == 0 ? nil : TimeInterval(seconds)
         DispatchQueue.main.async {
-            KeepAwakeManager.shared.disableLidClosePrevention()
-            self.updateIcon()
+            KeepAwakeManager.shared.enableScreenAwake(duration: duration)
+            KeepAwakeManager.shared.enableLidClosePrevention(duration: duration)
         }
     }
 
     @objc private func handleCLIStatus(_ notification: Notification) {
         DispatchQueue.main.async {
             let mgr = KeepAwakeManager.shared
-            let timerActive = TimerManager.shared.isTimerActive
-            let remaining = TimerManager.shared.remainingTime
-
-            var status = ""
-            if mgr.isScreenAwakeActive && mgr.isLidClosePreventionActive {
-                status = "Screen awake + Lid-close prevention active"
-            } else if mgr.isScreenAwakeActive {
-                status = "Screen awake"
-            } else if mgr.isLidClosePreventionActive {
-                status = "Lid-close prevention active"
-            } else {
-                status = "Inactive"
+            var status: String
+            switch (mgr.isScreenAwakeActive, mgr.isLidClosePreventionActive) {
+            case (true, true):   status = "Screen awake + Lid-close prevention active"
+            case (true, false):  status = "Screen awake"
+            case (false, true):  status = "Lid-close prevention active"
+            case (false, false): status = "Inactive"
+            }
+            if let remaining = TimerManager.shared.remainingTime {
+                let total = Int(remaining)
+                status += " | Timer: \(total / 60):\(String(format: "%02d", total % 60)) remaining"
             }
 
-            if timerActive, let remaining = remaining {
-                let mins = Int(remaining) / 60
-                let secs = Int(remaining) % 60
-                status += " | Timer: \(mins):\(String(format: "%02d", secs)) remaining"
-            }
+            var info: [String: Any] = [
+                "status": status,
+                "screen": mgr.isScreenAwakeActive,
+                "lid": mgr.isLidClosePreventionActive,
+                "timer": TimerManager.shared.isTimerActive,
+            ]
+            if let error = mgr.lastLidError { info["lidError"] = error }
 
             DistributedNotificationCenter.default().postNotificationName(
                 NSNotification.Name("com.crackinate.statusReply"),
                 object: nil,
-                userInfo: ["status": status],
+                userInfo: info,
                 options: .deliverImmediately
             )
         }
     }
+}
 
-    @objc private func handleCLITimer(_ notification: Notification) {
-        guard let duration = notification.userInfo?["duration"] as? Int, duration > 0 else { return }
-        DispatchQueue.main.async {
-            KeepAwakeManager.shared.enableScreenAwake(duration: TimeInterval(duration))
-            KeepAwakeManager.shared.enableLidClosePrevention(duration: TimeInterval(duration))
-            self.updateIcon()
-        }
-    }
+extension Notification.Name {
+    static let openSettingsRequested = Notification.Name("CrackinateOpenSettingsRequested")
 }

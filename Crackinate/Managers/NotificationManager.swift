@@ -2,15 +2,15 @@ import Foundation
 import UserNotifications
 
 /// Central notification manager for all user-facing alerts.
-/// Full implementation in Phase P8.
 final class NotificationManager {
     static let shared = NotificationManager()
     private init() {}
 
+    /// UNUserNotificationCenter crashes outside a proper .app bundle (e.g. `make run`).
+    private var isAvailable: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+
     func requestPermission() {
-        // UNUserNotificationCenter requires a proper .app bundle —
-        // guard against running as a raw executable during development
-        guard Bundle.main.bundleURL.pathExtension == "app" else {
+        guard isAvailable else {
             print("[Crackinate] Skipping notification permission — not running in .app bundle")
             return
         }
@@ -23,6 +23,7 @@ final class NotificationManager {
     }
 
     func send(title: String, body: String) {
+        guard isAvailable else { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body

@@ -30,16 +30,16 @@ final class IconProvider {
     /// Tooltip string for the menu bar icon.
     var toolTip: String {
         let mgr = KeepAwakeManager.shared
-        let timerActive = TimerManager.shared.isTimerActive
 
         if ThermalMonitor.shared.isInThermalDanger {
-            return "Crackinate — Thermal warning: keep-awake disabled"
+            return mgr.isAnyActive
+                ? "Crackinate — Mac is hot: keep-awake is still on"
+                : "Crackinate — Mac is hot: keep-awake is off"
         }
-        if timerActive, let remaining = TimerManager.shared.remainingTime {
-            let mins = Int(remaining) / 60
-            let secs = Int(remaining) % 60
-            let modes = activeModesDescription
-            return "Crackinate — \(modes) (\(mins):\(String(format: "%02d", secs)) remaining)"
+        if let deadline = TimerManager.shared.nextDeadline {
+            // An end time stays correct without redrawing the tooltip every second.
+            let time = deadline.formatted(date: .omitted, time: .shortened)
+            return "Crackinate — \(activeModesDescription) until \(time)"
         }
         switch (mgr.isScreenAwakeActive, mgr.isLidClosePreventionActive) {
         case (true, true):  return "Crackinate — Screen awake + Lid-close prevention"

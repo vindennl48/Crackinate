@@ -12,7 +12,6 @@ let package = Package(
             path: "Crackinate",
             exclude: [
                 "Info.plist",
-                "Assets.xcassets",
             ]
         ),
         .executableTarget(

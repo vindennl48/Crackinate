@@ -56,8 +56,6 @@ final class LidDetector {
             0
         ) else { return false }
 
-        defer { result.release() }
-
         let value = result.takeRetainedValue()
 
         // Newer macOS: value is a direct CFBoolean

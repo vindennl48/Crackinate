@@ -1,18 +1,17 @@
-CLI_NAME     := CrackinateCLI
 APP_NAME     := Crackinate
+CLI_NAME     := CrackinateCLI
 BUILD_DIR    := .build
-BUILD_ARCH   := arm64
+# Builds for the Mac you're on. Override with: make app BUILD_ARCH=x86_64
+BUILD_ARCH   ?= $(shell uname -m)
+# Ask SwiftPM where products go: the folder differs between Swift versions
+bin_path      = $(shell swift build -c $(1) --arch $(BUILD_ARCH) --show-bin-path)
 RELEASE_DIR  := $(BUILD_DIR)/release
 APP_BUNDLE   := $(RELEASE_DIR)/$(APP_NAME).app
-CONTENTS     := $(APP_BUNDLE)/Contents
-MACOS_DIR    := $(CONTENTS)/MacOS
-RESOURCES    := $(CONTENTS)/Resources
-CLI_BIN      := $(RELEASE_DIR)/$(CLI_NAME)
-SWIFT_FILES  := $(shell find Crackinate -name '*.swift' | sort)
-PLIST_SRC    := Crackinate/Info.plist
-ASSETS_DIR   := Crackinate/Assets.xcassets
+MACOS_DIR    := $(APP_BUNDLE)/Contents/MacOS
+# "-" is an ad-hoc signature. Set to a Developer ID to sign for distribution.
+SIGN_ID      ?= -
 
-.PHONY: all build release app clean run debug
+.PHONY: all build release app clean run test open install-cli
 
 all: app
 
@@ -24,39 +23,33 @@ build:
 release:
 	swift build -c release --arch $(BUILD_ARCH)
 
-# Create full .app bundle + CLI
+# Create and sign the .app bundle, with the CLI inside
 app: release
-	@echo "📦 Creating $(APP_NAME).app bundle..."
 	@rm -rf $(APP_BUNDLE)
 	@mkdir -p $(MACOS_DIR)
-	@mkdir -p $(RESOURCES)
-	@cp $(BUILD_DIR)/$(BUILD_ARCH)-apple-macosx/release/$(APP_NAME) $(MACOS_DIR)/
-	@cp $(BUILD_DIR)/$(BUILD_ARCH)-apple-macosx/release/$(CLI_NAME) $(MACOS_DIR)/ 2>/dev/null || true
-	@cp $(PLIST_SRC) $(CONTENTS)/Info.plist
-	@cp -R $(ASSETS_DIR) $(RESOURCES)/Assets.xcassets 2>/dev/null || true
-	@xattr -rd com.apple.quarantine $(APP_BUNDLE) 2>/dev/null || true
-	@echo "✅ $(APP_BUNDLE) created"
-	@echo "✅ CLI: $(CLI_BIN)"
+	@cp "$(call bin_path,release)/$(APP_NAME)" "$(call bin_path,release)/$(CLI_NAME)" $(MACOS_DIR)/
+	@cp Crackinate/Info.plist $(APP_BUNDLE)/Contents/Info.plist
+	@codesign --force --sign "$(SIGN_ID)" $(MACOS_DIR)/$(CLI_NAME)
+	@codesign --force --sign "$(SIGN_ID)" $(APP_BUNDLE)
+	@codesign --verify --strict $(APP_BUNDLE)
+	@echo "✅ $(APP_BUNDLE)"
 
 # Run debug build
 run: build
-	$(BUILD_DIR)/$(BUILD_ARCH)-apple-macosx/debug/$(APP_NAME)
+	"$(call bin_path,debug)/$(APP_NAME)"
+
+# Tests use fakes: they never change sleep settings, sudoers or LaunchAgents
+test:
+	swift test
 
 # Install CLI to /usr/local/bin as 'crackinate'
 install-cli: app
-	@cp $(CLI_BIN) /usr/local/bin/crackinate 2>/dev/null || (echo "Need sudo:" && sudo cp $(CLI_BIN) /usr/local/bin/crackinate)
-	@echo "✅ CLI installed to /usr/local/bin/crackinate"
+	sudo mkdir -p /usr/local/bin
+	sudo install -m 755 $(MACOS_DIR)/$(CLI_NAME) /usr/local/bin/crackinate
 
 # Open release app
 open: app
 	open $(APP_BUNDLE)
 
-# Clean
 clean:
 	rm -rf $(BUILD_DIR)
-
-# Debug info
-debug:
-	@echo "Swift files: $(SWIFT_FILES)"
-	@echo "Build arch:  $(BUILD_ARCH)"
-	@echo "App bundle:  $(APP_BUNDLE)"

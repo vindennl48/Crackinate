@@ -20,22 +20,6 @@ struct SettingsView: View {
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
         .frame(width: 450, height: 320)
-        .onAppear {
-            bringToFront()
-        }
-    }
-
-    /// Ensure the settings window is visible, not buried behind other apps.
-    private func bringToFront() {
-        NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            if let window = NSApp.windows.first(where: {
-                $0.contentView?.subviews.contains(where: { $0 is NSHostingView<SettingsView> }) ?? false
-            }) ?? NSApp.keyWindow {
-                window.makeKeyAndOrderFront(nil)
-                window.orderFrontRegardless()
-            }
-        }
     }
 }
 
@@ -43,29 +27,38 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     @AppStorage(SettingsKeys.launchAtLogin) private var launchAtLogin = false
+    @State private var errorMessage: String?
 
     var body: some View {
         Form {
-            Toggle("Launch at Login", isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { _, newValue in
-                    if newValue {
-                        do {
-                            try LaunchAgentManager.shared.enableAll()
-                        } catch {
-                            launchAtLogin = false
-                            print("[Crackinate] Launch at login failed: \(error)")
-                        }
-                    } else {
-                        LaunchAgentManager.shared.disableAll()
-                    }
-                }
+            Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
 
-            Text("Automatically start Crackinate when you log in, and restart if it crashes.")
+            Text("Start Crackinate when you log in, and restart it if it crashes. Takes effect the next time you log in.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
         }
         .padding()
+    }
+
+    private func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try LaunchAgentManager.shared.enable()
+            } else {
+                try LaunchAgentManager.shared.disable()
+            }
+            launchAtLogin = enabled
+            errorMessage = nil
+        } catch {
+            errorMessage = "Couldn't change this setting: \(error.localizedDescription)"
+        }
     }
 }
 
@@ -131,7 +124,7 @@ private struct SafetyTab: View {
 
             Toggle("Warn when enabling lid-close on battery", isOn: $warnOnBatteryLidClosed)
 
-            Text("Shows a confirmation dialog before enabling lid-close sleep prevention when running on battery power.")
+            Text("Asks before enabling lid-close prevention on battery, and notifies you if you unplug while it's on.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

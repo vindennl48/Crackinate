@@ -3,13 +3,11 @@ import CoreGraphics
 
 /// Dims the built-in display when the lid is closed on a MacBook.
 /// Uses CoreDisplay private API loaded via dlopen/dlsym.
-/// Captures the built-in display ID at init so it still works after lid-close
-/// disconnects the display from CoreGraphics.
+/// Remembers the built-in display ID while the lid is open, because closing the lid can
+/// disconnect the display from CoreGraphics.
 final class DisplayDimmer {
     static let shared = DisplayDimmer()
-    private init() {
-        builtInDisplayID = Self.findBuiltInDisplayID()
-    }
+    private init() {}
 
     // MARK: - Types
 
@@ -20,7 +18,7 @@ final class DisplayDimmer {
 
     private var savedBrightness: Double?
     private var didDim = false
-    private let builtInDisplayID: CGDirectDisplayID?
+    private var builtInDisplayID: CGDirectDisplayID?
 
     // Cached dylib handle — opened once
     private lazy var coreDisplayHandle: UnsafeMutableRawPointer? = {
@@ -29,12 +27,16 @@ final class DisplayDimmer {
 
     // MARK: - Public
 
-    /// Whether this machine has a built-in display (MacBook) that can be dimmed.
-    var hasBuiltInDisplay: Bool { builtInDisplayID != nil }
+    /// Look up the built-in display. Call at launch and whenever the lid opens;
+    /// a failed lookup keeps the last known ID.
+    func captureBuiltInDisplay() {
+        if let id = Self.findBuiltInDisplayID() { builtInDisplayID = id }
+    }
 
     /// Dim the built-in display to 0 brightness.
     func dim() {
         guard !didDim else { return }
+        if builtInDisplayID == nil { captureBuiltInDisplay() }
         guard let displayID = builtInDisplayID else { return }
         guard let handle = coreDisplayHandle else { return }
 
@@ -58,25 +60,20 @@ final class DisplayDimmer {
         print("[Crackinate] Display brightness restored to \(saved)")
     }
 
-    /// Check if the dimmer can actually control the display.
-    var isAvailable: Bool {
-        builtInDisplayID != nil && coreDisplayHandle != nil
-    }
-
     // MARK: - Private
 
     /// Find the built-in (MacBook internal) display ID.
-    /// Must be called while the lid is open — returns nil on desktop Macs.
+    /// Returns nil on desktop Macs, and possibly while the lid is closed.
     private static func findBuiltInDisplayID() -> CGDirectDisplayID? {
         var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
             return nil
         }
 
         let displays = UnsafeMutablePointer<CGDirectDisplayID>.allocate(capacity: Int(count))
         defer { displays.deallocate() }
 
-        guard CGGetActiveDisplayList(count, displays, &count) == .success else {
+        guard CGGetOnlineDisplayList(count, displays, &count) == .success else {
             return nil
         }
 

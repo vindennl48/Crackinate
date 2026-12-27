@@ -82,11 +82,8 @@ struct PopoverView: View {
             ToggleRow(
                 title: "Keep Screen Awake",
                 icon: "display",
-                isOn: $screenAwakeEnabled
+                isOn: screenToggleBinding
             )
-            .onChange(of: screenAwakeEnabled) { _, newValue in
-                handleScreenToggle(newValue)
-            }
 
             ToggleRow(
                 title: "Prevent Lid Sleep",
@@ -95,6 +92,20 @@ struct PopoverView: View {
             )
         }
         .padding(.horizontal)
+    }
+
+    /// Acts only on user input, so changes from the CLI or an expired timer aren't applied twice.
+    private var screenToggleBinding: Binding<Bool> {
+        Binding(
+            get: { screenAwakeEnabled },
+            set: { enable in
+                if enable {
+                    KeepAwakeManager.shared.enableScreenAwake(duration: selectedDuration.interval)
+                } else {
+                    KeepAwakeManager.shared.disableScreenAwake()
+                }
+            }
+        )
     }
 
     /// Custom binding for the lid toggle that intercepts the ON action
@@ -106,8 +117,9 @@ struct PopoverView: View {
                 if newValue {
                     handleLidEnableRequest()
                 } else {
-                    lidSleepDisabled = false
-                    KeepAwakeManager.shared.disableLidClosePrevention()
+                    KeepAwakeManager.shared.disableLidClosePrevention { error in
+                        if let error { showError("Couldn't Restore Normal Sleep", error) }
+                    }
                 }
             }
         )
@@ -137,10 +149,21 @@ struct PopoverView: View {
         }
 
         // 3. All checks passed — enable
-        lidSleepDisabled = true
-        let duration: TimeInterval? = (selectedDuration == .forever)
-            ? nil : TimeInterval(selectedDuration.rawValue)
-        KeepAwakeManager.shared.enableLidClosePrevention(duration: duration)
+        enableLid()
+    }
+
+    private func enableLid() {
+        KeepAwakeManager.shared.enableLidClosePrevention(duration: selectedDuration.interval) { error in
+            if let error { showError("Couldn't Prevent Lid Sleep", error) }
+        }
+    }
+
+    private func showError(_ title: String, _ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .critical
+        alert.runModal()
     }
 
     /// Battery warning: shows a confirmation dialog before enabling
@@ -162,16 +185,6 @@ struct PopoverView: View {
         }
     }
 
-    private func handleScreenToggle(_ enable: Bool) {
-        if enable {
-            let duration: TimeInterval? = (selectedDuration == .forever)
-                ? nil : TimeInterval(selectedDuration.rawValue)
-            KeepAwakeManager.shared.enableScreenAwake(duration: duration)
-        } else {
-            KeepAwakeManager.shared.disableScreenAwake()
-        }
-    }
-
     /// Shows sudoers setup alert. If user installs, keeps toggle ON and enables.
     /// If user cancels, reverts toggle OFF.
     private func handleLidEnableWithSetup() {
@@ -185,17 +198,10 @@ struct PopoverView: View {
         if alert.runModal() == .alertFirstButtonReturn {
             do {
                 try SudoersInstaller.shared.install()
-                lidSleepDisabled = true
-                let duration: TimeInterval? = (selectedDuration == .forever)
-                    ? nil : TimeInterval(selectedDuration.rawValue)
-                KeepAwakeManager.shared.enableLidClosePrevention(duration: duration)
+                enableLid()
             } catch {
                 lidSleepDisabled = false
-                let errorAlert = NSAlert()
-                errorAlert.messageText = "Setup Failed"
-                errorAlert.informativeText = error.localizedDescription
-                errorAlert.alertStyle = .critical
-                errorAlert.runModal()
+                showError("Setup Failed", error)
             }
         } else {
             lidSleepDisabled = false
@@ -207,7 +213,7 @@ struct PopoverView: View {
     private var timerSection: some View {
         VStack(spacing: 8) {
             if !isTimerActive {
-                TimerPicker(selectedDuration: $selectedDuration)
+                TimerPicker(selectedDuration: durationBinding)
                     .padding(.horizontal)
             }
             if isTimerActive, let remaining = timerRemaining {
@@ -215,30 +221,27 @@ struct PopoverView: View {
                     .padding(.horizontal)
             }
         }
-        .onChange(of: selectedDuration) { _, newDuration in
-            applyDurationToActiveToggles(newDuration)
-        }
     }
 
-    /// When the user changes the timer picker while a toggle is already ON,
-    /// restart that toggle with the new duration.
-    private func applyDurationToActiveToggles(_ duration: TimerDuration) {
-        let interval: TimeInterval? = (duration == .forever)
-            ? nil : TimeInterval(duration.rawValue)
-
-        if KeepAwakeManager.shared.isScreenAwakeActive {
-            KeepAwakeManager.shared.enableScreenAwake(duration: interval)
-        }
-        if KeepAwakeManager.shared.isLidClosePreventionActive {
-            // Don't show battery/sudoers alerts again — user already approved
-            KeepAwakeManager.shared.enableLidClosePrevention(duration: interval)
-        }
+    /// Picking a duration applies it to whatever is already on. Resetting the picker in code doesn't.
+    private var durationBinding: Binding<TimerDuration> {
+        Binding(
+            get: { selectedDuration },
+            set: { duration in
+                selectedDuration = duration
+                let manager = KeepAwakeManager.shared
+                if manager.isScreenAwakeActive {
+                    manager.enableScreenAwake(duration: duration.interval)
+                }
+                if manager.isLidClosePreventionActive {
+                    manager.enableLidClosePrevention(duration: duration.interval)
+                }
+            }
+        )
     }
 
     private func stopTimer() {
         KeepAwakeManager.shared.disableAll()
-        screenAwakeEnabled = false
-        lidSleepDisabled = false
         resetToDefaultDuration()
     }
 
@@ -256,19 +259,11 @@ struct PopoverView: View {
 
     private var bottomActions: some View {
         VStack(spacing: 4) {
-            if #available(macOS 14.0, *) {
-                SettingsLink {
-                    Label("Preferences...", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button(action: openPreferences) {
-                    Label("Preferences...", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
+            Button(action: openPreferences) {
+                Label("Preferences...", systemImage: "gearshape")
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .buttonStyle(.plain)
 
             Button(action: quitApp) {
                 Label("Quit Crackinate", systemImage: "xmark.circle")
@@ -286,27 +281,14 @@ struct PopoverView: View {
         lidSleepDisabled = KeepAwakeManager.shared.isLidClosePreventionActive
         isTimerActive = TimerManager.shared.isTimerActive
         timerRemaining = TimerManager.shared.remainingTime
-        timerDurationRaw = PersistenceManager.shared.timerDuration
-        if timerDurationRaw > 0, let dur = TimerDuration(rawValue: timerDurationRaw) {
-            selectedDuration = dur
-        }
+        if !isTimerActive { resetToDefaultDuration() }
     }
 
     private func openPreferences() {
-        // SettingsLink opens the SwiftUI Settings scene directly.
-        // Use the AppKit action as fallback.
-        NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak app = NSApp] in
-            guard let app else { return }
-            let sel = Selector(("showSettingsWindow:"))
-            if app.responds(to: sel) {
-                app.perform(sel, with: nil)
-            }
-        }
+        NotificationCenter.default.post(name: .openSettingsRequested, object: nil)
     }
 
     private func quitApp() {
-        KeepAwakeManager.shared.disableAll()
         NSApp.terminate(nil)
     }
 }

@@ -26,7 +26,8 @@ enum SettingsKeys {
 
     // Timer
     static let timerDuration = "timerDuration"          // seconds; 0 = forever
-    static let isTimerActive = "isTimerActive"
+    static let lidDeadline = "lidDeadline"
+    static let lidCleanupPending = "lidCleanupPending"
 
     // General
     static let launchAtLogin = "launchAtLogin"
@@ -39,6 +40,5 @@ enum SettingsKeys {
     static let warnOnBatteryLidClosed = "warnOnBatteryLidClosed"
 
     // Misc
-    static let hasCompletedSetup = "hasCompletedSetup"
     static let firstLaunchDate = "firstLaunchDate"
 }

@@ -15,11 +15,11 @@ let notificationStatusReply = "com.crackinate.statusReply"
 // MARK: - Helpers
 
 /// Post a distributed notification to the running Crackinate app.
-func postNotification(_ name: String) {
+func postNotification(_ name: String, userInfo: [String: Any]? = nil) {
     DistributedNotificationCenter.default().postNotificationName(
         NSNotification.Name(name),
         object: nil,
-        userInfo: nil,
+        userInfo: userInfo,
         deliverImmediately: true
     )
 }
@@ -36,41 +36,98 @@ func parseDuration(_ s: String) -> Int? {
     return nil
 }
 
-/// Query the running app for current status. Returns empty string on timeout.
-func getStatus() -> String {
-    let semaphore = DispatchSemaphore(value: 0)
-    var statusLine = ""
+/// What the app reports about itself.
+struct AppStatus: Equatable {
+    var text: String
+    var screen = false
+    var lid = false
+    var timer = false
+    var lidError: String?
 
-    var observer: NSObjectProtocol?
-    observer = DistributedNotificationCenter.default().addObserver(
-        forName: NSNotification.Name(notificationStatusReply),
-        object: nil,
-        queue: OperationQueue()
-    ) { notification in
-        if let info = notification.userInfo?["status"] as? String {
-            statusLine = info
-        }
-        semaphore.signal()
+    init(text: String, screen: Bool = false, lid: Bool = false, timer: Bool = false, lidError: String? = nil) {
+        self.text = text
+        self.screen = screen
+        self.lid = lid
+        self.timer = timer
+        self.lidError = lidError
     }
 
-    postNotification(notificationStatus)
-    _ = semaphore.wait(timeout: .now() + 2.0)
-    if let obs = observer {
-        DistributedNotificationCenter.default().removeObserver(obs)
+    init?(userInfo: [AnyHashable: Any]?) {
+        guard let userInfo, let text = userInfo["status"] as? String else { return nil }
+        self.init(
+            text: text,
+            screen: userInfo["screen"] as? Bool ?? false,
+            lid: userInfo["lid"] as? Bool ?? false,
+            timer: userInfo["timer"] as? Bool ?? false,
+            lidError: userInfo["lidError"] as? String
+        )
     }
-    return statusLine
 }
 
-/// Show hints if lid-close setup or app not running.
-func showSetupHints(from status: String) {
-    if status.isEmpty {
-        print("  ⚠ Could not reach Crackinate app — is it running?")
-        return
-    }
-    if status.contains("Lid-close") { return }
+/// Ask the running app for its status. Returns nil if it doesn't answer in time.
+func getStatus(timeout: TimeInterval = 2) -> AppStatus? {
+    var reply: AppStatus?
+    let center = DistributedNotificationCenter.default()
+    let observer = center.addObserver(
+        forName: NSNotification.Name(notificationStatusReply), object: nil, queue: nil
+    ) { reply = AppStatus(userInfo: $0.userInfo) }
+    defer { center.removeObserver(observer) }
 
-    print("  ⚠ Lid-close sleep prevention not active.")
-    print("  → Open the Crackinate popover and toggle \"Prevent Lid Sleep\" ON to complete one-time setup.")
+    postNotification(notificationStatus)
+    let deadline = Date(timeIntervalSinceNow: timeout)
+    while reply == nil, Date() < deadline {
+        RunLoop.current.run(mode: .default, before: min(deadline, Date(timeIntervalSinceNow: 0.05)))
+    }
+    return reply
+}
+
+/// The state a command should produce. nil fields don't matter.
+struct Expectation: Equatable {
+    var screen: Bool?
+    var lid: Bool?
+    var timer: Bool?
+
+    func isMet(by status: AppStatus) -> Bool {
+        (screen == nil || screen == status.screen)
+            && (lid == nil || lid == status.lid)
+            && (timer == nil || timer == status.timer)
+    }
+}
+
+/// Explain why the app didn't reach the expected state.
+func failureMessage(expected: Expectation, actual: AppStatus?) -> String {
+    guard let actual else { return "Crackinate stopped responding." }
+    var message = "Crackinate didn't do that. Current state: \(actual.text)"
+    if let error = actual.lidError, expected.lid != nil, expected.lid != actual.lid {
+        message += "\n  \(error)"
+        if expected.lid == true {
+            message += "\n  If you haven't done the one-time setup, turn on \"Prevent Lid Sleep\" in the Crackinate menu."
+        }
+    }
+    return message
+}
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    exit(1)
+}
+
+/// Send a command, then wait until the app confirms it. Exits non-zero if it doesn't.
+func perform(_ name: String, userInfo: [String: Any]? = nil, expecting expected: Expectation) {
+    guard getStatus() != nil else { fail("Could not reach Crackinate. Is it running?") }
+    postNotification(name, userInfo: userInfo)
+
+    let deadline = Date(timeIntervalSinceNow: 5)
+    var latest: AppStatus?
+    repeat {
+        latest = getStatus()
+        if let latest, expected.isMet(by: latest) {
+            print(latest.text)
+            return
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+    } while Date() < deadline
+    fail(failureMessage(expected: expected, actual: latest))
 }
 
 /// Print usage information.
@@ -84,7 +141,8 @@ func printUsage() {
       screen on|off         Toggle screen awake
       lid on|off            Toggle lid-close prevention
       status                Show current keep-awake state
-      timer 5m|15m|30m|1h|2h  Activate with timed auto-off
+      timer 5m|15m|30m|1h|2h|forever
+                            Activate, then turn off after that long
 
     Examples:
       crackinate activate

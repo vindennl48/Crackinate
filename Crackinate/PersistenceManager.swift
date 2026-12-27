@@ -7,9 +7,13 @@ final class PersistenceManager {
     // MARK: - Singleton
 
     static let shared = PersistenceManager()
-    private init() {}
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+
+    /// Tests pass their own suite so they never touch real preferences.
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     // MARK: - Register Defaults
 
@@ -18,12 +22,11 @@ final class PersistenceManager {
             SettingsKeys.screenAwakeEnabled: false,
             SettingsKeys.lidSleepDisabled: false,
             SettingsKeys.timerDuration: 0,            // 0 = forever
-            SettingsKeys.isTimerActive: false,
+            SettingsKeys.lidCleanupPending: false,
             SettingsKeys.launchAtLogin: false,
             SettingsKeys.dimDisplayWhenLidClosed: false,
             SettingsKeys.autoDisableOnThermal: true,
             SettingsKeys.warnOnBatteryLidClosed: true,
-            SettingsKeys.hasCompletedSetup: false,
         ])
     }
 
@@ -47,9 +50,17 @@ final class PersistenceManager {
         set { defaults.set(newValue, forKey: SettingsKeys.timerDuration) }
     }
 
-    var isTimerActive: Bool {
-        get { defaults.bool(forKey: SettingsKeys.isTimerActive) }
-        set { defaults.set(newValue, forKey: SettingsKeys.isTimerActive) }
+    /// When the current lid-close session ends. nil means no time limit.
+    /// Saved so a crash can't turn a timed session into an unlimited one.
+    var lidDeadline: Date? {
+        get { defaults.object(forKey: SettingsKeys.lidDeadline) as? Date }
+        set { defaults.set(newValue, forKey: SettingsKeys.lidDeadline) }
+    }
+
+    /// Lid-close prevention should be off, but pmset hasn't confirmed it yet.
+    var lidCleanupPending: Bool {
+        get { defaults.bool(forKey: SettingsKeys.lidCleanupPending) }
+        set { defaults.set(newValue, forKey: SettingsKeys.lidCleanupPending) }
     }
 
     // MARK: - General
@@ -79,11 +90,6 @@ final class PersistenceManager {
     }
 
     // MARK: - Setup
-
-    var hasCompletedSetup: Bool {
-        get { defaults.bool(forKey: SettingsKeys.hasCompletedSetup) }
-        set { defaults.set(newValue, forKey: SettingsKeys.hasCompletedSetup) }
-    }
 
     var firstLaunchDate: Date? {
         get { defaults.object(forKey: SettingsKeys.firstLaunchDate) as? Date }

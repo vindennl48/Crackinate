@@ -55,7 +55,12 @@ Crackinate/
 ├── README.md
 ├── docs/
 │   ├── UserGuide.md
-│   └── DeveloperGuide.md
+│   ├── DeveloperGuide.md
+│   ├── features.md                # Feature spec and status
+│   └── archive/                   # Original planning notes
+├── scripts/                       # install.sh, uninstall.sh, common.sh
+├── CLI/                           # `crackinate` command
+├── CLITests/
 ├── Crackinate/
 │   ├── CrackinateApp.swift        # @main entry, Settings scene
 │   ├── AppDelegate.swift          # NSStatusItem, lifecycle, single-instance
@@ -64,13 +69,15 @@ Crackinate/
 │   ├── IconProvider.swift         # Menu bar icon states (6 variants)
 │   ├── Info.plist                 # LSUIElement, bundle config
 │   ├── Managers/
-│   │   ├── KeepAwakeManager.swift     # Core: NSProcessInfo + pmset
-│   │   ├── TimerManager.swift         # Countdown + expiry callbacks
+│   │   ├── KeepAwakeManager.swift     # Core: state, failures, crash recovery
+│   │   ├── PmsetController.swift      # Runs pmset; SleepControlling protocol
+│   │   ├── InstanceLock.swift         # One running copy, via flock
+│   │   ├── TimerManager.swift         # One timer per mode
 │   │   ├── ThermalMonitor.swift       # Thermal safety observer
 │   │   ├── PowerMonitor.swift         # AC/battery via IOKit
 │   │   ├── LidDetector.swift          # IORegistry lid polling
 │   │   ├── SudoersInstaller.swift     # /etc/sudoers.d/ management
-│   │   ├── LaunchAgentManager.swift   # SMAppService + LaunchAgent
+│   │   ├── LaunchAgentManager.swift   # Launch at login + crash restart
 │   │   ├── NotificationManager.swift  # UNUserNotificationCenter
 │   │   └── DisplayDimmer.swift        # CoreDisplay brightness (experimental)
 │   ├── Views/
@@ -81,14 +88,14 @@ Crackinate/
 │       ├── TimerPicker.swift          # Duration picker (Forever/5m/15m/...)
 │       └── CountdownDisplay.swift     # Live countdown with stop button
 └── CrackinateTests/
-    ├── PmsetControllerTests.swift
-    ├── PersistenceManagerTests.swift
-    ├── TimerManagerTests.swift
+    ├── Fakes.swift                    # Fake pmset, worker and settings
+    ├── InstanceLockTests.swift
     ├── KeepAwakeManagerTests.swift
+    ├── LaunchAgentManagerTests.swift
+    ├── PersistenceManagerTests.swift
+    ├── PmsetControllerTests.swift
     ├── SudoersInstallerTests.swift
-    ├── PopoverViewLogicTests.swift
-    ├── BatteryWarningTests.swift
-    └── PowerMonitorTests.swift
+    └── TimerManagerTests.swift
 ```
 
 ## Key Design Decisions
@@ -101,9 +108,28 @@ Crackinate/
 
 A privileged helper daemon (SMAppService) requires XPC protocol code, code signing setup, and user approval in System Settings. The sudoers file approach is 10% of the code and provides identical functionality for pmset. Since this app isn't for the Mac App Store (Apple rejects lid-close prevention), the privileged helper adds no value.
 
+### Why does lid state follow pmset, not the toggle?
+
+`disablesleep` is system-wide and outlives the app. Showing "off" while it's still on could cook a Mac
+in a bag, so `KeepAwakeManager` changes its state only after `pmset` confirms. If turning it off fails,
+the mode stays on, the user is notified, and it retries every 30 seconds. `lidDeadline` and
+`lidCleanupPending` are saved so the next launch can finish the job after a crash or failed quit.
+
+### Why only a LaunchAgent for launch at login?
+
+Earlier versions also registered an SMAppService login item. Both started the app at login, and when
+launchd's copy lost the race it exited, so nothing restarted the other after a crash. Old login items
+are removed at launch. The LaunchAgent isn't loaded when the setting is turned on, because that would
+start a second copy; it takes effect at the next login.
+
+### Why one settings window in AppKit?
+
+macOS 14 removed the way to open a SwiftUI `Settings` scene from AppKit, which the right-click menu
+needs. `AppDelegate.showSettings()` is the single entry point.
+
 ### Why no Combine in Managers?
 
-Service-layer code uses plain closures, NotificationCenter, and delegates. Combine is used only in SwiftUI views (via `@Published`, `onReceive`, `onChange`). This keeps the managers simple and testable.
+Service-layer code uses plain closures and NotificationCenter. SwiftUI views use `onReceive` and `onChange`. This keeps the managers simple and testable.
 
 ## Building
 
@@ -125,8 +151,8 @@ make app
 # Open the built app
 open .build/release/Crackinate.app
 
-# Install to /Applications
-cp -R .build/release/Crackinate.app /Applications/
+# Build and install or upgrade
+./scripts/install.sh
 
 # Clean build artifacts
 make clean
@@ -143,6 +169,9 @@ sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 # Run all tests
 swift test
 
+# Tests never touch the real pmset setting, sudoers file, LaunchAgent or preferences.
+# Keep it that way: use ManagerTestCase and pass fakes in.
+
 # Run specific test suite
 swift test --filter PmsetControllerTests
 ```
@@ -151,9 +180,9 @@ swift test --filter PmsetControllerTests
 
 | Thread | What runs there |
 |--------|----------------|
-| **Main** | All UI updates, NSStatusItem, NSPopover, animation |
-| **Main run loop** | Timer.scheduledTimer callbacks, countdown ticks |
-| **Background** | pmset Process execution, IOKit polling (via Timer on main) |
+| **Main** | All UI and all manager state |
+| **Main run loop** | Expiry timers, lid and power polling |
+| **`com.crackinate.pmset` queue** | Changes to pmset, one at a time. Only quitting waits for it. |
 | **Notification callbacks** | Delivered on main thread |
 
 ## State Management
@@ -165,12 +194,12 @@ swift test --filter PmsetControllerTests
 | `screenAwakeEnabled` | Bool | false | Screen sleep toggle state |
 | `lidSleepDisabled` | Bool | false | Lid-close toggle state |
 | `timerDuration` | Int | 0 | Seconds; 0 = forever |
-| `isTimerActive` | Bool | false | Whether countdown is running |
+| `lidDeadline` | Date | nil | When the lid-close session ends |
+| `lidCleanupPending` | Bool | false | Lid-close prevention still needs turning off |
 | `launchAtLogin` | Bool | false | Launch at login |
 | `dimDisplayWhenLidClosed` | Bool | false | Dim display on lid close |
 | `autoDisableOnThermal` | Bool | true | Safety: auto-disable on critical |
 | `warnOnBatteryLidClosed` | Bool | true | Safety: battery warning |
-| `hasCompletedSetup` | Bool | false | First-run setup done |
 | `firstLaunchDate` | Date | nil | When app was first opened |
 
 ### Notification Names
@@ -181,6 +210,8 @@ swift test --filter PmsetControllerTests
 | `CrackinateLidClosePreventionDidChange` | Bool (NSNumber) | Lid-close toggled |
 | `CrackinatePowerSourceDidChange` | Bool (NSNumber) | AC/battery changed |
 | `CrackinateLidStateDidChange` | Bool (NSNumber) | Lid opened/closed |
+| `CrackinateThermalWarningDidChange` | nil | Thermal state changed |
+| `CrackinateOpenSettingsRequested` | nil | Popover asks for Settings |
 
 ## Adding Features
 
@@ -208,29 +239,15 @@ swift test --filter PmsetControllerTests
 
 ## Distribution
 
-### Not for Mac App Store
+Personal use only. Apple rejects App Store apps that prevent lid-close sleep, and there are no
+published releases. `make app` signs ad hoc, which is enough for the Mac that built it. To sign with
+a Developer ID, run `make app SIGN_ID="Developer ID Application: …"`.
 
-Apple rejects apps that prevent lid-close sleep. The `pmset -a disablesleep` command and CoreDisplay private API make App Store distribution impossible.
+## CLI Protocol
 
-### Distribution Methods
-
-- **Direct download** from GitHub Releases (`.zip`)
-- **Homebrew cask**
-
-### Notarization
-
-The app should be signed and notarized for distribution:
-
-```bash
-# Code sign
-codesign --deep --force --verify --verbose --sign "Developer ID" Crackinate.app
-
-# Notarize
-xcrun notarytool submit Crackinate.zip --apple-id "you@example.com" --team-id "TEAMID" --password "@keychain:AC_PASSWORD" --wait
-
-# Staple
-xcrun stapler staple Crackinate.app
-```
+The CLI and app talk through distributed notifications named `com.crackinate.*`. After each command,
+the CLI polls `status` until the reply (`screen`, `lid`, `timer`, `lidError`) matches what it asked
+for, or fails after 5 seconds. Install the app and CLI together, since older apps don't send those fields.
 
 ## Reference Implementations
 

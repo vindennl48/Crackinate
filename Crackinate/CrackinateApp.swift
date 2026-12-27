@@ -10,8 +10,13 @@ struct CrackinateApp: App {
     }
 
     var body: some Scene {
-        Settings {
-            SettingsView()
-        }
+        // SwiftUI needs a scene, but AppDelegate owns the real settings window.
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") { appDelegate.showSettings() }
+                        .keyboardShortcut(",")
+                }
+            }
     }
 }

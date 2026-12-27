@@ -1,71 +1,61 @@
 import Foundation
 
-/// Manages countdown timers for keep-awake duration limits.
-/// Full implementation in Phase P3.
+/// The two independent keep-awake modes. Each has its own timer.
+enum KeepAwakeMode: CaseIterable {
+    case screen
+    case lid
+}
+
+/// One countdown per keep-awake mode. Main thread only.
 final class TimerManager {
     static let shared = TimerManager()
-    private init() {}
+    init() {}
 
-    /// Published remaining time in seconds. nil when no timer is active.
-    private(set) var remainingTime: TimeInterval?
-
-    /// Whether a timer is currently active.
-    var isTimerActive: Bool { remainingTime != nil }
-
-    // Internal state
-    private var expiryWorkItem: DispatchWorkItem?
-    private var countdownTimer: Timer?
-    private var startTime: Date?
-    private var totalDuration: TimeInterval = 0
-
-    /// Start a countdown timer. When it expires, calls `onExpiry`.
-    func startTimer(duration: TimeInterval, onExpiry: @escaping () -> Void) {
-        stopTimer()
-
-        totalDuration = duration
-        startTime = Date()
-        remainingTime = duration
-
-        // Schedule the expiry callback
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.remainingTime = nil
-            self?.countdownTimer?.invalidate()
-            self?.countdownTimer = nil
-            self?.startTime = nil
-            self?.totalDuration = 0
-            PersistenceManager.shared.isTimerActive = false
-            onExpiry()
-        }
-        expiryWorkItem = workItem
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + duration,
-            execute: workItem
-        )
-
-        // Update the countdown display every second
-        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self, let start = self.startTime else { return }
-            let elapsed = Date().timeIntervalSince(start)
-            self.remainingTime = max(0, self.totalDuration - elapsed)
-        }
-
-        PersistenceManager.shared.isTimerActive = true
-        print("[Crackinate] Timer started: \(Int(duration))s")
+    private struct Entry {
+        let deadline: Date
+        let timer: Timer
+        let onExpiry: () -> Void
     }
 
-    /// Cancel the timer without calling the expiry callback.
-    func stopTimer() {
-        expiryWorkItem?.cancel()
-        expiryWorkItem = nil
+    private var entries: [KeepAwakeMode: Entry] = [:]
 
-        countdownTimer?.invalidate()
-        countdownTimer = nil
+    var isTimerActive: Bool { !entries.isEmpty }
 
-        remainingTime = nil
-        startTime = nil
-        totalDuration = 0
+    /// The next deadline across both modes.
+    var nextDeadline: Date? { entries.values.map(\.deadline).min() }
 
-        PersistenceManager.shared.isTimerActive = false
-        print("[Crackinate] Timer stopped")
+    /// Seconds until the next deadline. nil when no timer is active.
+    var remainingTime: TimeInterval? {
+        nextDeadline.map { max(0, $0.timeIntervalSinceNow) }
+    }
+
+    func deadline(for mode: KeepAwakeMode) -> Date? { entries[mode]?.deadline }
+
+    /// Start (or restart) one mode's timer. The other mode's timer is unaffected.
+    func startTimer(for mode: KeepAwakeMode, deadline: Date, onExpiry: @escaping () -> Void) {
+        stopTimer(for: mode)
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            self?.expire(mode)
+        }
+        entries[mode] = Entry(deadline: deadline, timer: timer, onExpiry: onExpiry)
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Cancel one mode's timer without calling its expiry callback.
+    func stopTimer(for mode: KeepAwakeMode) {
+        entries.removeValue(forKey: mode)?.timer.invalidate()
+    }
+
+    /// Fire anything already past its deadline. Run-loop timers can pause while the Mac sleeps.
+    func expireOverdue(now: Date = Date()) {
+        for mode in KeepAwakeMode.allCases {
+            if let entry = entries[mode], entry.deadline <= now { expire(mode) }
+        }
+    }
+
+    private func expire(_ mode: KeepAwakeMode) {
+        guard let entry = entries.removeValue(forKey: mode) else { return }
+        entry.timer.invalidate()
+        entry.onExpiry()
     }
 }

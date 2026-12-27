@@ -1,173 +1,209 @@
 import XCTest
 @testable import Crackinate
 
-/// Tests for KeepAwakeManager — state transitions, disableAll, and state reconciliation.
-final class KeepAwakeManagerTests: XCTestCase {
+final class KeepAwakeManagerTests: ManagerTestCase {
 
-    override func setUp() {
-        super.setUp()
-        // Reset the manager to a clean state before each test
-        KeepAwakeManager.shared.disableAll()
-        UserDefaults.standard.register(defaults: [
-            SettingsKeys.screenAwakeEnabled: false,
-            SettingsKeys.lidSleepDisabled: false,
-        ])
+    // MARK: - Basics
+
+    func testScreenOnAndOff() {
+        manager.enableScreenAwake()
+        XCTAssertTrue(manager.isScreenAwakeActive)
+        XCTAssertTrue(persistence.screenAwakeEnabled)
+
+        manager.disableScreenAwake()
+        XCTAssertFalse(manager.isScreenAwakeActive)
+        XCTAssertFalse(persistence.screenAwakeEnabled)
+        XCTAssertEqual(sleep.calls, [], "screen mode must not touch pmset")
     }
 
-    override func tearDown() {
-        KeepAwakeManager.shared.disableAll()
-        super.tearDown()
+    func testLidOnAndOff() {
+        manager.enableLidClosePrevention()
+        XCTAssertTrue(manager.isLidClosePreventionActive)
+        XCTAssertTrue(persistence.lidSleepDisabled)
+
+        manager.disableLidClosePrevention()
+        XCTAssertFalse(manager.isLidClosePreventionActive)
+        XCTAssertFalse(persistence.lidSleepDisabled)
+        XCTAssertEqual(sleep.calls, [true, false])
     }
 
-    // MARK: - Screen Awake
-
-    func testEnableScreenAwake_SetsState() {
-        KeepAwakeManager.shared.enableScreenAwake()
-        XCTAssertTrue(KeepAwakeManager.shared.isScreenAwakeActive)
+    func testDisablingWhenOffDoesNothing() {
+        manager.disableAll()
+        XCTAssertEqual(sleep.calls, [])
     }
 
-    func testDisableScreenAwake_SetsState() {
-        KeepAwakeManager.shared.enableScreenAwake()
-        KeepAwakeManager.shared.disableScreenAwake()
-        XCTAssertFalse(KeepAwakeManager.shared.isScreenAwakeActive)
-    }
-
-    func testEnableScreenAwake_Idempotent() {
-        KeepAwakeManager.shared.enableScreenAwake()
-        KeepAwakeManager.shared.enableScreenAwake()  // should not double-assert
-        XCTAssertTrue(KeepAwakeManager.shared.isScreenAwakeActive)
-    }
-
-    func testDisableScreenAwake_Idempotent() {
-        KeepAwakeManager.shared.disableScreenAwake()
-        XCTAssertFalse(KeepAwakeManager.shared.isScreenAwakeActive)
-    }
-
-    // MARK: - Lid-Close Prevention
-
-    func testEnableLidClosePrevention_SetsState() {
-        // This test may fail if sudoers isn't installed — that's expected behavior
-        // We test the state management, not the actual pmset call
-        // The enable method will fail gracefully if sudoers is missing
-        KeepAwakeManager.shared.enableLidClosePrevention()
-        // Either it works (state = true) or it fails (state = false) — both are valid
-        // We just verify it doesn't crash
-    }
-
-    func testDisableLidClosePrevention_WhenNotActive() {
-        KeepAwakeManager.shared.disableLidClosePrevention()
-        XCTAssertFalse(KeepAwakeManager.shared.isLidClosePreventionActive)
-    }
-
-    // MARK: - isAnyActive
-
-    func testIsAnyActive_NoModes() {
-        XCTAssertFalse(KeepAwakeManager.shared.isAnyActive)
-    }
-
-    func testIsAnyActive_ScreenOnly() {
-        KeepAwakeManager.shared.enableScreenAwake()
-        XCTAssertTrue(KeepAwakeManager.shared.isAnyActive)
-    }
-
-    // MARK: - disableAll
-
-    func testDisableAll_FromScreenAwake() {
-        KeepAwakeManager.shared.enableScreenAwake()
-        KeepAwakeManager.shared.disableAll()
-        XCTAssertFalse(KeepAwakeManager.shared.isScreenAwakeActive)
-        XCTAssertFalse(KeepAwakeManager.shared.isAnyActive)
-    }
-
-    func testDisableAll_WhenNothingActive() {
-        KeepAwakeManager.shared.disableAll()
-        XCTAssertFalse(KeepAwakeManager.shared.isScreenAwakeActive)
-        XCTAssertFalse(KeepAwakeManager.shared.isLidClosePreventionActive)
-        XCTAssertFalse(KeepAwakeManager.shared.isAnyActive)
-    }
-
-    // MARK: - State Restoration
-
-    func testPerformStateRestoration_NoMismatch() {
-        // When everything is off, restoration should be a no-op
-        KeepAwakeManager.shared.performStateRestoration()
-        XCTAssertFalse(KeepAwakeManager.shared.isScreenAwakeActive)
-        // Lid-close state depends on actual pmset — just verify no crash
-    }
-
-    // MARK: - Screen Awake With Duration
-
-    func testEnableScreenAwake_WithDuration() {
-        KeepAwakeManager.shared.enableScreenAwake(duration: 60)
-        XCTAssertTrue(KeepAwakeManager.shared.isScreenAwakeActive)
-        XCTAssertTrue(TimerManager.shared.isTimerActive)
-
-        // Clean up
-        KeepAwakeManager.shared.disableScreenAwake()
-    }
-
-    // MARK: - PersistenceManager Sync
-
-    func testEnableScreenAwake_PersistsToUserDefaults() {
-        KeepAwakeManager.shared.enableScreenAwake()
-        XCTAssertTrue(PersistenceManager.shared.screenAwakeEnabled)
-    }
-
-    func testDisableScreenAwake_ClearsUserDefaults() {
-        KeepAwakeManager.shared.enableScreenAwake()
-        KeepAwakeManager.shared.disableScreenAwake()
-        XCTAssertFalse(PersistenceManager.shared.screenAwakeEnabled)
-    }
-
-    // MARK: - Notification Posting
-
-    func testEnableScreenAwake_PostsNotification() {
-        let expectation = self.expectation(description: "notification posted")
-
-        let observer = NotificationCenter.default.addObserver(
-            forName: .screenAwakeDidChange,
-            object: nil,
-            queue: .main
-        ) { notification in
-            if let value = notification.object as? NSNumber, value.boolValue == true {
-                expectation.fulfill()
-            }
+    func testChangesPostNotifications() {
+        let on = expectation(forNotification: .lidClosePreventionDidChange, object: nil) {
+            ($0.object as? NSNumber)?.boolValue == true
         }
-
-        KeepAwakeManager.shared.enableScreenAwake()
-
-        wait(for: [expectation], timeout: 2.0)
-        NotificationCenter.default.removeObserver(observer)
+        manager.enableLidClosePrevention()
+        wait(for: [on], timeout: 1)
     }
 
-    func testDisableScreenAwake_PostsNotification() {
-        KeepAwakeManager.shared.enableScreenAwake()
+    // MARK: - Timers
 
-        let expectation = self.expectation(description: "disable notification")
+    func testBothModesTurnOffWhenTheirTimersExpire() {
+        var expired = 0
+        manager.onSessionExpired = { expired += 1 }
+        manager.enableScreenAwake(duration: 0.2)
+        manager.enableLidClosePrevention(duration: 0.2)
+        wait(seconds: 0.6)
 
-        let observer = NotificationCenter.default.addObserver(
-            forName: .screenAwakeDidChange,
-            object: nil,
-            queue: .main
-        ) { notification in
-            if let value = notification.object as? NSNumber, value.boolValue == false {
-                expectation.fulfill()
-            }
-        }
-
-        KeepAwakeManager.shared.disableScreenAwake()
-
-        wait(for: [expectation], timeout: 2.0)
-        NotificationCenter.default.removeObserver(observer)
+        XCTAssertFalse(manager.isScreenAwakeActive)
+        XCTAssertFalse(manager.isLidClosePreventionActive)
+        XCTAssertEqual(sleep.disabled, false)
+        XCTAssertEqual(expired, 1)
     }
 
-    // MARK: - Timer Cleanup on Disable
+    func testTurningOneModeOffKeepsTheOtherTimer() {
+        manager.enableScreenAwake(duration: 60)
+        manager.enableLidClosePrevention(duration: 60)
+        manager.disableScreenAwake()
+        XCTAssertNotNil(timers.deadline(for: .lid))
+        XCTAssertNil(timers.deadline(for: .screen))
+    }
 
-    func testDisableScreenAwake_StopsTimer() {
-        KeepAwakeManager.shared.enableScreenAwake(duration: 60)
-        XCTAssertTrue(TimerManager.shared.isTimerActive)
+    func testSwitchingToForeverCancelsTheTimers() {
+        manager.enableScreenAwake(duration: 60)
+        manager.enableLidClosePrevention(duration: 60)
+        manager.enableScreenAwake()
+        manager.enableLidClosePrevention()
+        XCTAssertFalse(timers.isTimerActive)
+        XCTAssertNil(persistence.lidDeadline)
+        XCTAssertTrue(manager.isScreenAwakeActive && manager.isLidClosePreventionActive)
+        XCTAssertEqual(sleep.calls, [true], "changing the timer must not run pmset again")
+    }
 
-        KeepAwakeManager.shared.disableScreenAwake()
-        XCTAssertFalse(TimerManager.shared.isTimerActive)
+    // MARK: - Failures
+
+    func testFailedEnableReportsOff() {
+        sleep.error = FakeError()
+        var reported: Error?
+        manager.enableLidClosePrevention(duration: 60) { reported = $0 }
+        XCTAssertNotNil(reported)
+        XCTAssertFalse(manager.isLidClosePreventionActive)
+        XCTAssertFalse(persistence.lidSleepDisabled)
+        XCTAssertFalse(timers.isTimerActive)
+        XCTAssertEqual(manager.lastLidError, "pmset said no")
+    }
+
+    func testFailedDisableStillReportsOn() {
+        manager.enableLidClosePrevention()
+        sleep.error = FakeError()
+        var failures = 0
+        manager.onDisableFailed = { _ in failures += 1 }
+        manager.disableLidClosePrevention()
+
+        XCTAssertTrue(manager.isLidClosePreventionActive, "sleep is still disabled, so don't claim otherwise")
+        XCTAssertTrue(persistence.lidSleepDisabled)
+        XCTAssertTrue(persistence.lidCleanupPending)
+        XCTAssertEqual(failures, 1)
+
+        sleep.error = nil
+        manager.disableLidClosePrevention()
+        XCTAssertFalse(manager.isLidClosePreventionActive)
+        XCTAssertFalse(persistence.lidCleanupPending)
+    }
+
+    // MARK: - Overlapping requests
+
+    func testTurningOffWhileTurningOnEndsOff() {
+        worker.isHeld = true
+        manager.enableLidClosePrevention()
+        manager.disableLidClosePrevention()
+        worker.flush()
+        XCTAssertFalse(manager.isLidClosePreventionActive)
+        XCTAssertEqual(sleep.disabled, false)
+    }
+
+    func testTurningOnWhileTurningOffEndsOn() {
+        manager.enableLidClosePrevention()
+        worker.isHeld = true
+        manager.disableLidClosePrevention()
+        manager.enableLidClosePrevention()
+        worker.flush()
+        XCTAssertTrue(manager.isLidClosePreventionActive)
+        XCTAssertEqual(sleep.disabled, true)
+        XCTAssertFalse(persistence.lidCleanupPending)
+    }
+
+    // MARK: - Quitting
+
+    func testShutDownRestoresSleep() {
+        manager.enableScreenAwake()
+        manager.enableLidClosePrevention()
+        manager.shutDown()
+        XCTAssertEqual(sleep.disabled, false)
+        XCTAssertFalse(manager.isAnyActive)
+    }
+
+    func testShutDownWhileStillTurningOnRestoresSleep() {
+        worker.isHeld = true
+        manager.enableLidClosePrevention()
+        manager.shutDown()
+        XCTAssertEqual(sleep.disabled, false)
+    }
+
+    func testFailedShutDownIsFinishedAtNextLaunch() {
+        manager.enableLidClosePrevention()
+        sleep.error = FakeError()
+        manager.shutDown()
+        XCTAssertEqual(sleep.disabled, true)
+
+        sleep.error = nil
+        relaunch()
+        XCTAssertEqual(manager.performStateRestoration(), .turningOff)
+        XCTAssertEqual(sleep.disabled, false)
+    }
+
+    // MARK: - After a crash
+
+    func testCrashDuringTimedSessionKeepsTheDeadline() throws {
+        manager.enableLidClosePrevention(duration: 60)
+        let deadline = try XCTUnwrap(timers.deadline(for: .lid))
+        relaunch()
+        XCTAssertEqual(manager.performStateRestoration(), .resumed)
+        XCTAssertTrue(manager.isLidClosePreventionActive)
+        let restored = try XCTUnwrap(timers.deadline(for: .lid))
+        XCTAssertEqual(restored.timeIntervalSince(deadline), 0, accuracy: 0.01)
+    }
+
+    func testSessionThatEndedWhileNotRunningIsTurnedOff() {
+        manager.enableLidClosePrevention(duration: 60)
+        relaunch()
+        XCTAssertEqual(manager.performStateRestoration(now: Date(timeIntervalSinceNow: 120)), .turningOff)
+        XCTAssertEqual(sleep.disabled, false)
+        XCTAssertFalse(manager.isLidClosePreventionActive)
+    }
+
+    func testUnlimitedSessionIsResumed() {
+        manager.enableLidClosePrevention()
+        relaunch()
+        XCTAssertEqual(manager.performStateRestoration(), .resumed)
+        XCTAssertFalse(timers.isTimerActive)
+    }
+
+    func testStaleSettingsAreCleared() {
+        persistence.lidSleepDisabled = true
+        persistence.screenAwakeEnabled = true
+        XCTAssertEqual(manager.performStateRestoration(), .clean)
+        XCTAssertFalse(persistence.lidSleepDisabled)
+        XCTAssertFalse(persistence.screenAwakeEnabled)
+    }
+
+    func testSleepDisabledBySomethingElseIsReportedNotChanged() {
+        sleep.disabled = true
+        XCTAssertEqual(manager.performStateRestoration(), .disabledElsewhere)
+        XCTAssertEqual(sleep.calls, [])
+
+        manager.restoreNormalSleep()
+        XCTAssertEqual(sleep.disabled, false)
+    }
+
+    func testUnreadablePmsetKeepsTheRecord() {
+        persistence.lidSleepDisabled = true
+        sleep.disabled = nil
+        XCTAssertEqual(manager.performStateRestoration(), .unknown)
+        XCTAssertTrue(persistence.lidSleepDisabled)
     }
 }

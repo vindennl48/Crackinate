@@ -1,67 +1,42 @@
 import Foundation
 
-/// Manages the one-time installation of a passwordless sudoers file for pmset.
-/// Full implementation in Phase P6.
+/// Manages the one-time installation of a passwordless sudoers rule for pmset.
 final class SudoersInstaller {
     static let shared = SudoersInstaller()
     private init() {}
 
-    /// Check if the sudoers file exists.
     func isInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: "/etc/sudoers.d/crackinate")
+        FileManager.default.fileExists(atPath: Constants.sudoersPath)
     }
 
-    /// Install the sudoers file (requires admin privileges).
-    /// Uses AppleScript `do shell script ... with administrator privileges`.
-    func install() throws {
-        let sudoersContent = """
+    /// Lets one user run exactly two commands as root: sleep on, and sleep off.
+    static func ruleContent(uid: uid_t) -> String {
+        """
         # Crackinate — passwordless pmset for lid-close sleep toggle
-        ALL ALL=(ALL) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
+        #\(uid) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
 
         """
-
-        // Write to a temp file
-        let tempPath = NSTemporaryDirectory() + "crackinate_sudoers"
-        try sudoersContent.write(toFile: tempPath, atomically: true, encoding: .utf8)
-
-        // Use AppleScript to move with admin privileges
-        let script = """
-        do shell script "cp \(tempPath) /etc/sudoers.d/crackinate && chmod 440 /etc/sudoers.d/crackinate && rm \(tempPath)" with administrator privileges
-        """
-
-        let appleScript = NSAppleScript(source: script)
-        var error: NSDictionary?
-        appleScript?.executeAndReturnError(&error)
-
-        if let error = error {
-            throw NSError(
-                domain: "SudoersInstall",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "\(error)"]
-            )
-        }
-
-        print("[Crackinate] Sudoers file installed successfully")
     }
 
-    /// Remove the sudoers file (requires admin privileges).
-    func uninstall() throws {
-        let script = """
-        do shell script "rm -f /etc/sudoers.d/crackinate" with administrator privileges
-        """
+    /// Checks the syntax first: a broken file in /etc/sudoers.d can break sudo itself.
+    static func installCommand(source: String, destination: String) -> String {
+        "/usr/sbin/visudo -cf '\(source)' && /usr/bin/install -m 440 -o root -g wheel '\(source)' '\(destination)'"
+    }
 
-        let appleScript = NSAppleScript(source: script)
+    /// Install the rule. Shows the macOS administrator prompt.
+    func install() throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crackinate-sudoers-\(UUID().uuidString)")
+        try Self.ruleContent(uid: getuid()).write(to: temp, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let command = Self.installCommand(source: temp.path, destination: Constants.sudoersPath)
         var error: NSDictionary?
-        appleScript?.executeAndReturnError(&error)
-
-        if let error = error {
-            throw NSError(
-                domain: "SudoersInstall",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "\(error)"]
-            )
+        NSAppleScript(source: "do shell script \"\(command)\" with administrator privileges")?
+            .executeAndReturnError(&error)
+        if let error {
+            let message = error[NSAppleScript.errorMessage] as? String ?? "\(error)"
+            throw NSError(domain: "SudoersInstall", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
         }
-
-        print("[Crackinate] Sudoers file removed")
     }
 }

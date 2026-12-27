@@ -11,6 +11,9 @@ enum TimerDuration: Int, CaseIterable, Identifiable {
 
     var id: Int { rawValue }
 
+    /// nil means no time limit.
+    var interval: TimeInterval? { self == .forever ? nil : TimeInterval(rawValue) }
+
     var label: String {
         switch self {
         case .forever:        return "Forever"

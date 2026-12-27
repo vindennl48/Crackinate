@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - Notification Names
-
 extension Notification.Name {
     /// Posted when screen-awake state changes. Object is `true`/`false` as NSNumber.
     static let screenAwakeDidChange = Notification.Name("CrackinateScreenAwakeDidChange")
@@ -9,297 +7,274 @@ extension Notification.Name {
     static let lidClosePreventionDidChange = Notification.Name("CrackinateLidClosePreventionDidChange")
 }
 
-// MARK: - Pmset Error
-
-enum PmsetError: Error, LocalizedError {
-    case requiresSudoers
-    case commandFailed(String)
-    case notInstalled
-
-    var errorDescription: String? {
-        switch self {
-        case .requiresSudoers:
-            return "Root privileges required. Run the one-time setup to enable lid-close sleep prevention."
-        case .commandFailed(let detail):
-            return "pmset command failed: \(detail)"
-        case .notInstalled:
-            return "pmset is not available on this system."
-        }
-    }
-}
-
-// MARK: - Pmset Controller
-
-/// Low-level wrapper around `/usr/bin/pmset` for lid-close sleep management.
-enum PmsetController {
-    private static let pmsetPath = "/usr/bin/pmset"
-    private static let sudoPath = "/usr/bin/sudo"
-
-    /// Check whether `disablesleep` is currently enabled (1).
-    static func isSleepDisabled() -> Bool {
-        // Quick check via pmset -g (no sudo needed to read)
-        guard let output = run(pmsetPath, arguments: ["-g", "live"]) else { return false }
-        return parseSleepDisabled(from: output)
-    }
-
-    /// Set `disablesleep` to 1 (prevent sleep) or 0 (allow sleep).
-    /// Requires the sudoers file to be installed for passwordless operation.
-    static func setDisableSleep(_ disable: Bool) throws {
-        let value = disable ? "1" : "0"
-
-        // Use sudo so it doesn't prompt if the sudoers file is installed
-        let result = run(sudoPath, arguments: [pmsetPath, "-a", "disablesleep", value])
-
-        if result == nil {
-            throw PmsetError.commandFailed("Unable to execute pmset")
-        }
-
-        // Verify the change took effect
-        Thread.sleep(forTimeInterval: 0.3)
-        let current = isSleepDisabled()
-        if current != disable {
-            // pmset may have failed due to missing sudoers — try to detect the reason
-            if !SudoersInstaller.shared.isInstalled() {
-                throw PmsetError.requiresSudoers
-            }
-            throw PmsetError.commandFailed("pmset ran but state did not change to \(value)")
-        }
-    }
-
-    // MARK: - Private Helpers
-
-    private static func run(_ executable: String, arguments: [String]) -> String? {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: executable)
-        task.arguments = arguments
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        task.standardOutput = outPipe
-        task.standardError = errPipe
-
-        do {
-            try task.run()
-            task.waitUntilExit()
-        } catch {
-            print("[Crackinate] pmset process error: \(error)")
-            return nil
-        }
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: outData, encoding: .utf8)
-    }
-
-    /// Parse "SleepDisabled  1" or "SleepDisabled  0" from `pmset -g live` output.
-    static func parseSleepDisabled(from output: String) -> Bool {
-        for line in output.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("SleepDisabled") {
-                // Format: "SleepDisabled            1"
-                let parts = trimmed.components(separatedBy: .whitespaces)
-                if let last = parts.last, last == "1" {
-                    return true
-                }
-                return false
-            }
-        }
-        return false
-    }
-}
-
-// MARK: - Keep-Awake Manager
-
-/// Central singleton managing screen-sleep assertions and lid-close sleep prevention.
+/// Owns the screen-sleep assertion and lid-close sleep prevention. Main thread only.
+///
+/// `disablesleep` is system-wide and outlives this process, so lid state always reflects
+/// what pmset confirmed: if turning it off fails, the mode stays "active" and is retried.
 final class KeepAwakeManager {
     static let shared = KeepAwakeManager()
-    private init() {
-        // Defer state restoration to after app launch
+
+    enum Restoration: Equatable {
+        /// Sleep is allowed; nothing to do.
+        case clean
+        /// A previous session was still valid and has been resumed.
+        case resumed
+        /// A previous session had ended, so it is being turned off.
+        case turningOff
+        /// Sleep is disabled, but not by us.
+        case disabledElsewhere
+        /// pmset could not be read.
+        case unknown
     }
+
+    private let sleep: SleepControlling
+    private let persistence: PersistenceManager
+    private let timers: TimerManager
+    private let worker: LidWorker
+    private static let cleanupRetryDelay: TimeInterval = 30
+
+    init(
+        sleep: SleepControlling = PmsetController(),
+        persistence: PersistenceManager = .shared,
+        timers: TimerManager = .shared,
+        worker: LidWorker = LidWorker()
+    ) {
+        self.sleep = sleep
+        self.persistence = persistence
+        self.timers = timers
+        self.worker = worker
+    }
+
+    /// Called when a timed session ends and nothing is keeping the Mac awake any more.
+    var onSessionExpired: (() -> Void)?
+    /// Called when normal sleep could not be restored.
+    var onDisableFailed: ((Error) -> Void)?
 
     // MARK: - Screen Sleep
 
-    /// The retained activity token from NSProcessInfo.beginActivity.
     private var screenActivity: NSObjectProtocol?
+    var isScreenAwakeActive: Bool { screenActivity != nil }
 
-    /// Whether screen sleep is currently being prevented.
-    private(set) var isScreenAwakeActive: Bool = false
-
-    /// Prevent the display and system from idle-sleeping.
-    /// If already active, just restarts the timer with the new duration.
+    /// Prevent idle sleep. If already active, only the timer changes; `nil` means no time limit.
     func enableScreenAwake(duration: TimeInterval? = nil) {
-        if screenActivity != nil {
-            // Already active — just restart the timer if a duration is given
-            if let duration = duration {
-                TimerManager.shared.startTimer(duration: duration) { [weak self] in
-                    self?.disableScreenAwake()
-                }
-            }
-            return
+        if screenActivity == nil {
+            screenActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .idleDisplaySleepDisabled],
+                reason: "Crackinate: User requested keep-awake mode"
+            )
         }
+        persistence.screenAwakeEnabled = true
 
-        let options: ProcessInfo.ActivityOptions = [
-            .idleSystemSleepDisabled,
-            .idleDisplaySleepDisabled,
-        ]
-        screenActivity = ProcessInfo.processInfo.beginActivity(
-            options: options,
-            reason: "Crackinate: User requested keep-awake mode"
-        )
-
-        isScreenAwakeActive = true
-        PersistenceManager.shared.screenAwakeEnabled = true
-        postScreenAwakeNotification()
-
-        if let duration = duration {
-            TimerManager.shared.startTimer(duration: duration) { [weak self] in
-                self?.disableScreenAwake()
+        if let duration {
+            timers.startTimer(for: .screen, deadline: Date(timeIntervalSinceNow: duration)) { [weak self] in
+                guard let self else { return }
+                self.disableScreenAwake()
+                if !self.isAnyActive { self.onSessionExpired?() }
             }
-            PersistenceManager.shared.isTimerActive = true
+        } else {
+            timers.stopTimer(for: .screen)
         }
-
-        print("[Crackinate] Screen awake enabled")
+        postScreenChange()
     }
 
-    /// Release the screen-sleep assertion.
     func disableScreenAwake() {
         guard let activity = screenActivity else { return }
-
         ProcessInfo.processInfo.endActivity(activity)
         screenActivity = nil
-
-        isScreenAwakeActive = false
-        PersistenceManager.shared.screenAwakeEnabled = false
-        TimerManager.shared.stopTimer()
-        postScreenAwakeNotification()
-
-        print("[Crackinate] Screen awake disabled")
+        persistence.screenAwakeEnabled = false
+        timers.stopTimer(for: .screen)
+        postScreenChange()
     }
 
     // MARK: - Lid-Close Prevention
 
-    /// Whether lid-close sleep is currently being prevented (pmset disablesleep 1).
-    private(set) var isLidClosePreventionActive: Bool = false
+    /// Whether lid-close sleep is prevented, as last confirmed by pmset.
+    private(set) var isLidClosePreventionActive = false
+    /// Why the last enable or disable failed; nil after a success.
+    private(set) var lastLidError: String?
 
-    /// Prevent the Mac from sleeping when the lid is closed.
-    /// If already active, just restarts the timer with the new duration.
-    func enableLidClosePrevention(duration: TimeInterval? = nil) {
-        if isLidClosePreventionActive {
-            // Already active — just restart the timer if a duration is given
-            if let duration = duration {
-                TimerManager.shared.startTimer(duration: duration) { [weak self] in
-                    self?.disableLidClosePrevention()
-                }
-            }
+    /// What was last asked for. Differs from the confirmed state while pmset runs or after a failure.
+    private var lidWanted = false
+    /// Identifies the newest request, so results of superseded ones are ignored.
+    private var lidRequest = 0
+
+    /// Prevent lid-close sleep. If already active, only the timer changes; `nil` means no time limit.
+    func enableLidClosePrevention(duration: TimeInterval? = nil, completion: ((Error?) -> Void)? = nil) {
+        let deadline = duration.map { Date(timeIntervalSinceNow: $0) }
+        persistence.lidCleanupPending = false
+
+        if isLidClosePreventionActive && lidWanted {
+            setLidDeadline(deadline)
+            postLidChange()
+            completion?(nil)
             return
         }
 
-        do {
-            try PmsetController.setDisableSleep(true)
-            isLidClosePreventionActive = true
-            PersistenceManager.shared.lidSleepDisabled = true
-            postLidCloseNotification()
+        lidWanted = true
+        lidRequest += 1
+        let request = lidRequest
+        // Recorded before pmset runs, so a crash in between is still cleaned up at next launch.
+        persistence.lidSleepDisabled = true
+        persistence.lidDeadline = deadline
 
-            // If a duration was specified, schedule auto-disable
-            if let duration = duration {
-                TimerManager.shared.startTimer(duration: duration) { [weak self] in
-                    self?.disableLidClosePrevention()
+        let sleep = self.sleep
+        worker.run({ Self.error { try sleep.setDisableSleep(true) } }) { [weak self] error in
+            guard let self, request == self.lidRequest else { return }
+            self.lastLidError = error?.localizedDescription
+            if error != nil {
+                if self.sleep.isSleepDisabled() == false {
+                    self.markLidOff()
+                } else {
+                    // pmset may have applied the change without confirming it: undo it.
+                    self.turnLidOff()
                 }
+            } else {
+                self.isLidClosePreventionActive = true
+                self.persistence.lidSleepDisabled = true
+                self.setLidDeadline(deadline)
+                self.postLidChange()
             }
-
-            print("[Crackinate] Lid-close prevention enabled")
-        } catch {
-            print("[Crackinate] Failed to enable lid-close prevention: \(error.localizedDescription)")
-            // Re-throw? No — post a notification so the UI can show an alert
-            NotificationCenter.default.post(
-                name: .lidClosePreventionDidChange,
-                object: false
-            )
+            completion?(error)
         }
     }
 
-    /// Re-enable normal lid-close sleep behavior.
-    func disableLidClosePrevention() {
-        guard isLidClosePreventionActive else { return }
-
-        do {
-            try PmsetController.setDisableSleep(false)
-        } catch {
-            print("[Crackinate] Warning: Failed to disable lid-close prevention: \(error.localizedDescription)")
-            // Even if pmset fails, update our local state to avoid stale state
+    /// Allow lid-close sleep again.
+    func disableLidClosePrevention(completion: ((Error?) -> Void)? = nil) {
+        guard isLidClosePreventionActive || lidWanted else {
+            completion?(nil)
+            return
         }
+        turnLidOff(completion: completion)
+    }
 
+    /// Turn off a `disablesleep` setting this app did not create, at the user's request.
+    func restoreNormalSleep(completion: ((Error?) -> Void)? = nil) {
+        turnLidOff(completion: completion)
+    }
+
+    private func turnLidOff(
+        expired: Bool = false, isRetry: Bool = false, completion: ((Error?) -> Void)? = nil
+    ) {
+        lidWanted = false
+        lidRequest += 1
+        let request = lidRequest
+        timers.stopTimer(for: .lid)
+        persistence.lidCleanupPending = true
+
+        let sleep = self.sleep
+        worker.run({ Self.error { try sleep.setDisableSleep(false) } }) { [weak self] error in
+            guard let self, request == self.lidRequest else { return }
+            self.lastLidError = error?.localizedDescription
+            if let error {
+                // Sleep is still disabled: say so, and keep trying.
+                self.isLidClosePreventionActive = true
+                self.persistence.lidSleepDisabled = true
+                self.postLidChange()
+                self.scheduleCleanupRetry(request: request)
+                if !isRetry { self.onDisableFailed?(error) }
+            } else {
+                self.markLidOff()
+                if expired && !self.isAnyActive { self.onSessionExpired?() }
+            }
+            completion?(error)
+        }
+    }
+
+    private func scheduleCleanupRetry(request: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.cleanupRetryDelay) { [weak self] in
+            guard let self, request == self.lidRequest, self.persistence.lidCleanupPending else { return }
+            self.turnLidOff(isRetry: true)
+        }
+    }
+
+    private func setLidDeadline(_ deadline: Date?) {
+        persistence.lidDeadline = deadline
+        guard let deadline else {
+            timers.stopTimer(for: .lid)
+            return
+        }
+        timers.startTimer(for: .lid, deadline: deadline) { [weak self] in
+            self?.turnLidOff(expired: true)
+        }
+    }
+
+    private func markLidOff() {
         isLidClosePreventionActive = false
-        PersistenceManager.shared.lidSleepDisabled = false
-        TimerManager.shared.stopTimer()
-        postLidCloseNotification()
-
-        print("[Crackinate] Lid-close prevention disabled")
+        lidWanted = false
+        timers.stopTimer(for: .lid)
+        persistence.lidSleepDisabled = false
+        persistence.lidDeadline = nil
+        persistence.lidCleanupPending = false
+        postLidChange()
     }
 
     // MARK: - Both
 
-    /// Whether any keep-awake mode is active.
     var isAnyActive: Bool { isScreenAwakeActive || isLidClosePreventionActive }
 
-    /// Release all assertions and re-enable sleep. Called on app quit and thermal critical.
     func disableAll() {
         disableScreenAwake()
         disableLidClosePrevention()
-        print("[Crackinate] All keep-awake modes disabled")
+    }
+
+    /// Release everything before the process exits, waiting for pmset to finish.
+    func shutDown() {
+        disableScreenAwake()
+        guard isLidClosePreventionActive || lidWanted || persistence.lidCleanupPending else { return }
+
+        lidRequest += 1
+        persistence.lidCleanupPending = true
+        let sleep = self.sleep
+        if let error = worker.runSync({ Self.error { try sleep.setDisableSleep(false) } }) {
+            // The pending flag stays set, so the next launch finishes the job.
+            print("[Crackinate] Could not restore normal sleep on quit: \(error.localizedDescription)")
+        } else {
+            markLidOff()
+        }
     }
 
     // MARK: - State Restoration
 
-    /// Check pmset state on launch and reconcile with persisted settings.
-    /// If `pmset disablesleep` is 1 but our settings say false, the app or system
-    /// crashed while prevention was active — offer to correct it.
-    func performStateRestoration() {
-        let pmsetDisabled = PmsetController.isSleepDisabled()
-        let settingsDisabled = PersistenceManager.shared.lidSleepDisabled
+    /// Reconcile the real pmset state with what we recorded before the last exit or crash.
+    @discardableResult
+    func performStateRestoration(now: Date = Date()) -> Restoration {
+        // Screen assertions die with the process that made them.
+        persistence.screenAwakeEnabled = false
 
-        if pmsetDisabled && !settingsDisabled {
-            print("[Crackinate] State mismatch: pmset shows disabled but settings say enabled=false")
-            // Post notification so UI can show an alert offering to fix
-            NotificationCenter.default.post(
-                name: .lidClosePreventionDidChange,
-                object: true // true = mismatch detected
-            )
-        } else if settingsDisabled {
-            // Settings say lid-close prevention was enabled. Re-enable it.
-            // This handles the case where the system was rebooted — pmset disablesleep
-            // persists, so we just need to update our local state.
-            if pmsetDisabled {
-                isLidClosePreventionActive = true
-                postLidCloseNotification()
-                print("[Crackinate] Restored lid-close prevention state from pmset")
-            } else {
-                // Settings say enabled, but pmset says disabled — something reset it.
-                // Clear the setting to match reality.
-                PersistenceManager.shared.lidSleepDisabled = false
-                print("[Crackinate] State mismatch: settings said enabled but pmset shows disabled. Corrected.")
-            }
+        guard let sleepDisabled = sleep.isSleepDisabled() else { return .unknown }
+        guard sleepDisabled else {
+            markLidOff()
+            return .clean
+        }
+        guard persistence.lidSleepDisabled || persistence.lidCleanupPending else {
+            return .disabledElsewhere
         }
 
-        // Screen awake assertions never persist across launches, so always start disabled.
+        isLidClosePreventionActive = true
+        let deadline = persistence.lidDeadline
+        if persistence.lidCleanupPending || (deadline.map { $0 <= now } ?? false) {
+            turnLidOff()
+            return .turningOff
+        }
+        lidWanted = true
+        setLidDeadline(deadline)
+        postLidChange()
+        return .resumed
     }
 
     // MARK: - Private
 
-    private func postScreenAwakeNotification() {
-        NotificationCenter.default.post(
-            name: .screenAwakeDidChange,
-            object: NSNumber(value: isScreenAwakeActive)
-        )
-        NotificationCenter.default.post(
-            name: .lidClosePreventionDidChange,
-            object: NSNumber(value: isLidClosePreventionActive)
-        )
+    private static func error(from work: () throws -> Void) -> Error? {
+        do { try work(); return nil } catch { return error }
     }
 
-    private func postLidCloseNotification() {
+    private func postScreenChange() {
         NotificationCenter.default.post(
-            name: .lidClosePreventionDidChange,
-            object: NSNumber(value: isLidClosePreventionActive)
-        )
+            name: .screenAwakeDidChange, object: NSNumber(value: isScreenAwakeActive))
+    }
+
+    private func postLidChange() {
+        NotificationCenter.default.post(
+            name: .lidClosePreventionDidChange, object: NSNumber(value: isLidClosePreventionActive))
     }
 }

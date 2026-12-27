@@ -1,141 +1,75 @@
 import XCTest
 @testable import Crackinate
 
-/// Tests for TimerManager — countdown creation, cancellation, expiry callback.
 final class TimerManagerTests: XCTestCase {
+    private var timers: TimerManager!
 
     override func setUp() {
         super.setUp()
-        // Ensure timer is stopped before each test
-        TimerManager.shared.stopTimer()
+        timers = TimerManager()
     }
 
     override func tearDown() {
-        TimerManager.shared.stopTimer()
+        KeepAwakeMode.allCases.forEach(timers.stopTimer(for:))
         super.tearDown()
     }
 
-    // MARK: - Initial State
-
-    func testInitialState_IsNotActive() {
-        XCTAssertFalse(TimerManager.shared.isTimerActive)
-        XCTAssertNil(TimerManager.shared.remainingTime)
+    private func start(_ mode: KeepAwakeMode, in seconds: TimeInterval, _ onExpiry: @escaping () -> Void = {}) {
+        timers.startTimer(for: mode, deadline: Date(timeIntervalSinceNow: seconds), onExpiry: onExpiry)
     }
 
-    // MARK: - Start / Stop
-
-    func testStartTimer_SetsRemainingTime() {
-        let expectation = self.expectation(description: "timer starts")
-
-        TimerManager.shared.startTimer(duration: 5.0) {
-            // expiry callback — won't fire in this test
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            XCTAssertTrue(TimerManager.shared.isTimerActive)
-            XCTAssertNotNil(TimerManager.shared.remainingTime)
-            expectation.fulfill()
-        }
-
-        wait(for: [expectation], timeout: 2.0)
+    func testStartsInactive() {
+        XCTAssertFalse(timers.isTimerActive)
+        XCTAssertNil(timers.remainingTime)
     }
 
-    func testStopTimer_ClearsState() {
-        let expectation = self.expectation(description: "timer stops")
-
-        TimerManager.shared.startTimer(duration: 10.0) {
-            XCTFail("Expiry callback should not fire after stop")
+    func testExpiryClearsStateBeforeCallback() {
+        let expired = expectation(description: "expired")
+        start(.screen, in: 0.1) { [timers] in
+            XCTAssertFalse(timers!.isTimerActive)
+            expired.fulfill()
         }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            XCTAssertTrue(TimerManager.shared.isTimerActive)
-            TimerManager.shared.stopTimer()
-
-            XCTAssertFalse(TimerManager.shared.isTimerActive)
-            XCTAssertNil(TimerManager.shared.remainingTime)
-            expectation.fulfill()
-        }
-
-        wait(for: [expectation], timeout: 2.0)
+        wait(for: [expired], timeout: 2)
     }
 
-    func testStartTimer_StopsPreviousTimer() {
-        _ = {
-            // Callbacks for first and second timers — both should be cancelled
-        }
-
-        TimerManager.shared.startTimer(duration: 10.0) {}
-        TimerManager.shared.startTimer(duration: 10.0) {}
-
-        // Only the second timer should be active
-        XCTAssertTrue(TimerManager.shared.isTimerActive)
-        TimerManager.shared.stopTimer()
-        XCTAssertFalse(TimerManager.shared.isTimerActive)
+    func testModesExpireIndependently() {
+        let screen = expectation(description: "screen"), lid = expectation(description: "lid")
+        start(.screen, in: 0.1) { screen.fulfill() }
+        start(.lid, in: 0.2) { lid.fulfill() }
+        wait(for: [screen, lid], timeout: 2, enforceOrder: true)
     }
 
-    // MARK: - Expiry
-
-    func testTimerExpiry_FiresCallback() {
-        let expectation = self.expectation(description: "timer expires")
-
-        TimerManager.shared.startTimer(duration: 0.5) {
-            expectation.fulfill()
-        }
-
-        wait(for: [expectation], timeout: 2.0)
+    func testStoppedTimerDoesNotFire() {
+        start(.screen, in: 0.1) { XCTFail("fired after stop") }
+        timers.stopTimer(for: .screen)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
     }
 
-    func testTimerExpiry_ClearsState() {
-        let expectation = self.expectation(description: "timer expires and clears state")
-
-        TimerManager.shared.startTimer(duration: 0.5) {
-            XCTAssertFalse(TimerManager.shared.isTimerActive)
-            XCTAssertNil(TimerManager.shared.remainingTime)
-            expectation.fulfill()
-        }
-
-        wait(for: [expectation], timeout: 2.0)
+    func testRestartReplacesTheSameModesTimer() {
+        let second = expectation(description: "second")
+        start(.screen, in: 0.1) { XCTFail("replaced timer fired") }
+        start(.screen, in: 0.2) { second.fulfill() }
+        wait(for: [second], timeout: 2)
     }
 
-    // MARK: - Countdown Decrements
-
-    func testCountdown_DecrementsOverTime() {
-        let expectation = self.expectation(description: "countdown decrements")
-
-        TimerManager.shared.startTimer(duration: 10.0) {}
-
-        // After 1 second, the remaining time should be roughly 9 seconds
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            let remaining = TimerManager.shared.remainingTime ?? 0
-            XCTAssertGreaterThan(remaining, 0)
-            XCTAssertLessThanOrEqual(remaining, 9.5)  // should be ~9.0, allow some slop
-            expectation.fulfill()
-        }
-
-        wait(for: [expectation], timeout: 3.0)
+    func testRemainingTimeIsTheNextDeadline() throws {
+        start(.screen, in: 100)
+        start(.lid, in: 50)
+        XCTAssertEqual(try XCTUnwrap(timers.remainingTime), 50, accuracy: 1)
     }
 
-    // MARK: - Negative Duration
-
-    func testStartTimer_NegativeDuration_ExpiresImmediately() {
-        let expectation = self.expectation(description: "negative duration expires")
-
-        TimerManager.shared.startTimer(duration: -1.0) {
-            expectation.fulfill()
-        }
-
-        wait(for: [expectation], timeout: 1.0)
+    func testPastDeadlineFiresImmediately() {
+        let expired = expectation(description: "expired")
+        start(.lid, in: -5) { expired.fulfill() }
+        wait(for: [expired], timeout: 1)
     }
 
-    // MARK: - Zero Duration
-
-    func testStartTimer_ZeroDuration_ExpiresImmediately() {
-        let expectation = self.expectation(description: "zero duration expires")
-
-        TimerManager.shared.startTimer(duration: 0.0) {
-            expectation.fulfill()
-        }
-
-        wait(for: [expectation], timeout: 1.0)
+    func testExpireOverdueFiresOnlyWhatIsDue() {
+        var fired: [KeepAwakeMode] = []
+        start(.screen, in: 50) { fired.append(.screen) }
+        start(.lid, in: 500) { fired.append(.lid) }
+        timers.expireOverdue(now: Date(timeIntervalSinceNow: 100))
+        XCTAssertEqual(fired, [.screen])
+        XCTAssertNotNil(timers.deadline(for: .lid))
     }
 }

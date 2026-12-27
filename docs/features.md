@@ -76,12 +76,13 @@ Crackinate is a macOS menu bar app that prevents screen sleep and lid-close slee
 **Behavior:**
 - Timer counts down in the menu bar popover (e.g., "Screen awake — 14:32 remaining")
 - When timer expires, assertions are released / pmset is reset to 0
-- App shows a notification: "Keep-awake session ended"
-- If the app is quit before the timer expires, the timer is lost (screen sleep assertion may persist briefly via system timeout)
-- If lid-close prevention was timer-based, pmset resets to 0 (NOT lost on quit — this is the kernel setting)
+- Each mode has its own timer
+- App shows a notification when the last timed session ends
+- Quitting turns everything off
+- After a crash, a timed lid-close session keeps its original end time
 
 **Implementation:** 
-- Screen sleep: `caffeinate -d -i -t <seconds>` subprocess, OR Timer + `ProcessInfo.endActivity`
+- Screen sleep: Timer + `ProcessInfo.endActivity`
 - Lid-close: Timer + `pmset -a disablesleep 0` on expiry
 
 **Settings UI:** Picker or segmented control for preset durations, plus a custom text field for arbitrary minutes.
@@ -126,7 +127,9 @@ Crackinate is a macOS menu bar app that prevents screen sleep and lid-close slee
 ```
 screenAwakeEnabled        Bool    (current toggle state for F1)
 lidSleepDisabled          Bool    (current toggle state for F2)
-defaultTimerDuration      Int     (seconds, 0 = forever)
+timerDuration             Int     (default timer in seconds, 0 = forever)
+lidDeadline               Date    (when the lid-close session ends)
+lidCleanupPending         Bool    (lid-close prevention still needs turning off)
 launchAtLogin             Bool
 dimDisplayWhenLidClosed   Bool
 warnOnBatteryLidClosed    Bool
@@ -141,13 +144,11 @@ autoDisableOnThermal      Bool
 
 **Description:** Option to automatically start Crackinate when the user logs in.
 
-**Implementation:** `SMAppService.mainApp.register()` / `unregister()`
+**Implementation:** The same LaunchAgent as F10, with `RunAtLoad`
 
 **Behavior:**
-- Toggle in Settings → General
-- User must approve first time (macOS shows notification)
-- When enabled, app launches hidden (menu bar only) at login
-- The app restores its last known keep-awake state on launch
+- Toggle in Settings → General, effective from the next login
+- App launches hidden (menu bar only)
 
 ---
 
@@ -161,7 +162,6 @@ autoDisableOnThermal      Bool
 - Crashes (non-zero exit): restarts after 5-second throttle
 - User chooses Quit from menu (exit 0): does NOT restart
 - Force Quit from Activity Monitor (SIGKILL): restarts
-- User holds Option and clicks Quit: does NOT restart (clean exit)
 - If user disables "Launch at Login", the LaunchAgent is removed
 
 ---
@@ -192,9 +192,8 @@ autoDisableOnThermal      Bool
 
 **Behavior:**
 - When user toggles F2 ON while on battery: show dialog "Lid-close sleep prevention on battery will drain your battery quickly. Continue?"
-- User choice is remembered for this session
 - If AC power is lost while F2 is active: show notification
-- Optional: auto-disable F2 when switching to battery (configurable in Settings)
+- Not implemented: auto-disable F2 when switching to battery
 
 **Implementation:** `IOPSCopyPowerSourcesInfo` polling or `IOPSNotificationCreateRunLoopSource`
 
@@ -235,11 +234,10 @@ autoDisableOnThermal      Bool
 
 **Behavior:**
 - Screen sleep assertions are released via `ProcessInfo.endActivity`
-- The `caffeinate` subprocess (if any) is terminated
 - Lid-close prevention (`pmset disablesleep`) is set back to 0
 - Any active timers are cancelled
 
-**Implementation:** `NSApplication.willTerminateNotification` handler + `AppDelegate.applicationWillTerminate`
+**Implementation:** `AppDelegate.applicationWillTerminate`, also reached on SIGTERM and SIGINT
 
 ---
 
@@ -252,12 +250,12 @@ autoDisableOnThermal      Bool
 **States:**
 | State | Icon | Description |
 |-------|------|-------------|
-| Inactive | ☀️ Sun / empty cup | No keep-awake active |
-| Screen only | ☕️ Filled cup | Screen sleep prevented |
+| Inactive | ☀️ Sun | No keep-awake active |
+| Screen only | 🖥 Display | Screen sleep prevented |
 | Lid-close only | 🌙 Moon | Lid-close sleep disabled |
 | Both active | ⚡ Lightning bolt | Full keep-awake |
 | Timer active | ⏳ Hourglass | Timer countdown in progress |
-| Thermal warning | 🔥 Fire | Critical temperature — keep-awake disabled |
+| Thermal warning | 🔥 Fire | Serious or critical temperature |
 
 **Interaction:**
 - Left-click: toggle popover open/closed
@@ -290,11 +288,10 @@ autoDisableOnThermal      Bool
 - Toggles react immediately (no "Apply" button)
 - Timer picker and countdown only visible when a toggle is ON
 - Popover dismisses when clicking outside (`.transient` behavior)
-- Popover can be pinned open by holding Option while clicking
 
 ---
 
-### F18 — Keyboard Shortcut
+### F18 — Keyboard Shortcut (not implemented)
 
 **Description:** Global keyboard shortcut to toggle the primary keep-awake mode.
 
@@ -314,6 +311,13 @@ autoDisableOnThermal      Bool
 **Notifications:**
 | Event | Notification |
 |-------|-------------|
+| Last timed session ends | "Keep-awake ended" |
+| Thermal serious | "High Temperature" |
+| Thermal critical | "Critical Temperature" |
+| Unplugged with lid-close prevention on | "Switched to battery" |
+| Normal sleep couldn't be restored | "Your Mac still won't sleep" |
+
+-------|-------------|
 | Timer expired | "Keep-awake session ended. Your Mac can now sleep normally." |
 | Thermal critical | "Crackinate disabled keep-awake due to critical temperature." |
 | Battery warning | "Lid-close sleep prevention is active on battery power." |
@@ -325,29 +329,22 @@ autoDisableOnThermal      Bool
 
 ### N1 — Minimum macOS Version
 
-**Target:** macOS 14 (Sonoma) — supports SMAppService without deprecation warnings, MenuBarExtra available.  
-**Fallback:** macOS 13 (Ventura) at minimum for SMAppService.
+**Target:** macOS 14 (Sonoma)
 
 ### N2 — Distribution
 
-**Not for Mac App Store** — Apple rejects apps that disable lid-close sleep. Distribute via:
-- Direct download from GitHub Releases (`.dmg` or `.zip`)
-- Homebrew cask
+Personal use, built from source. Not for the Mac App Store: Apple rejects apps that disable lid-close sleep.
 
-### N3 — Notarization
+### N4 — Native Builds
 
-App must be signed and notarized for distribution. The sudoers file approach and IOKit calls pass notarization. CoreDisplay private API (display dimming) should be optional and loaded via `dlopen`/`dlsym` to avoid static linking issues.
-
-### N4 — Apple Silicon Native
-
-Must run natively on Apple Silicon (M1/M2/M3/M4). Both Intel and ARM builds in a Universal Binary.
+Builds natively for the Mac running `make`. No Universal Binary.
 
 ### N5 — Low Resource Usage
 
 Menu bar app must be lightweight:
 - CPU: <1% when idle (polling timer at 2s intervals is the only background work)
 - Memory: <50MB resident
-- No background processes except the optional `caffeinate` subprocess during active keep-awake
+- No background processes
 
 ---
 
@@ -368,17 +365,17 @@ Menu bar app must be lightweight:
 - [x] F15 — Safe Shutdown on Quit
 - [x] F16 — Menu Bar Icon
 - [x] F17 — Popover Menu
+- [x] F14 — Display Dimming When Lid Closed
+- [x] F19 — Notifications
+- [x] CLI companion (`crackinate activate|deactivate|screen|lid|status|timer`)
 
 ### v1.1
 - [ ] F6 — Countdown Display in menu bar
-- [ ] F13 — Lid State Awareness (icon changes when lid closes)
-- [ ] F14 — Display Dimming When Lid Closed
+- [ ] F13 — Show lid state in the UI (the app already detects it)
 - [ ] F18 — Keyboard Shortcut
-- [ ] F19 — Notifications
 
 ### v2.0
 - [ ] Custom timer durations (freeform text input)
 - [ ] Per-app keep-awake triggers (e.g., "stay awake while Zoom is running")
 - [ ] Schedules (e.g., "keep awake weekdays 9AM–5PM")
 - [ ] Apple Watch complication / iOS companion for remote toggle
-- [ ] CLI companion (`crackinate on|off|status|timer 30m`)

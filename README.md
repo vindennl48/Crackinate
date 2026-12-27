@@ -14,7 +14,7 @@ Crackinate keeps your Mac awake when you need it — with configurable timers, p
 - 🌡 **Thermal Safety** — Auto-disables all keep-awake on critical system temperature
 - 🔋 **Battery Warnings** — Confirms before enabling lid-close prevention on battery
 - 🖥 **Display Dimming** — Dims built-in display when lid closes while keep-awake is active
-- 🚀 **Launch at Login + Auto-Revive** — SMAppService + LaunchAgent ensures the app restarts after a crash
+- 🚀 **Launch at Login + Auto-Revive** — A LaunchAgent starts the app at login and restarts it after a crash
 - ⌨️ **CLI Companion** — Control keep-awake from the terminal (`crackinate activate`, `crackinate status`, etc.)
 - 🔒 **Single Instance** — Prevents duplicate menu bar icons
 - 💾 **Persistent Settings** — All preferences survive reboots via UserDefaults
@@ -22,7 +22,7 @@ Crackinate keeps your Mac awake when you need it — with configurable timers, p
 ## Requirements
 
 - macOS 14 (Sonoma) or later
-- Apple Silicon or Intel
+- Apple Silicon or Intel (`make` builds for the Mac you run it on; only Apple Silicon has been tested)
 
 ## Installation
 
@@ -41,7 +41,7 @@ open .build/release/Crackinate.app
 ./scripts/install.sh
 ```
 
-This uninstalls any previous version, builds the app, installs to `/Applications`, and sets up the CLI to `/usr/local/bin/crackinate`.
+This builds the app, replaces any previous version in `/Applications`, and installs the CLI to `/usr/local/bin/crackinate`. Your settings and the one-time lid-close setup are kept. If the build fails, the installed version isn't touched.
 
 ### Uninstall
 
@@ -49,7 +49,7 @@ This uninstalls any previous version, builds the app, installs to `/Applications
 ./scripts/uninstall.sh
 ```
 
-Removes the app, CLI, sudoers file, LaunchAgent, and UserDefaults.
+Turns normal sleep back on, then removes the app, CLI, sudoers file, LaunchAgent, and settings. Use this rather than deleting the app by hand.
 
 ### Build with Xcode
 
@@ -74,7 +74,7 @@ crackinate timer 30m          # Activate with 30-minute auto-off
 crackinate status             # Show current state
 ```
 
-If the app isn't running or lid-close needs setup, the CLI will tell you.
+Each command waits for the app to confirm the change, prints the new state, and exits non-zero if it didn't happen. `timer forever` removes the time limit.
 
 ## Usage
 
@@ -117,18 +117,18 @@ Select a duration from the picker to automatically disable keep-awake after that
 - **Forever** — Stays active until manually turned off
 - **5 min / 15 min / 30 min / 1 hr / 2 hr** — Auto-disables on expiry
 
-You can change the timer at any time, even while keep-awake is active. The countdown restarts with the new duration. When the timer expires or you click Stop, the picker resets to your default from Settings.
+Each mode has its own timer; the countdown shows whichever ends next. While a countdown is running, click Stop to choose a different duration, or use `crackinate timer`. When the timer expires or you click Stop, the picker resets to your default from Settings.
 
 A countdown timer appears in the popover when a timed session is active.
 
 ## Settings
 
-Open Settings from the popover gear icon or `Cmd+,`:
+Open Settings from the popover, or right-click the menu bar icon:
 
 - **General** — Launch at Login toggle
 - **Keep Awake** — Default timer duration
 - **Display** — Dim built-in display when lid closed (experimental)
-- **Safety** — Auto-disable on critical thermal / Battery warnings
+- **Safety** — Auto-disable on critical temperature / Battery warnings
 - **About** — Version info
 
 ## Safety
@@ -143,11 +143,13 @@ Enabling lid-close prevention on battery power shows a confirmation dialog (can 
 
 ### Single Instance
 
-Crackinate detects if another copy is already running and refuses to launch a duplicate — no more double menu bar icons.
+Only one copy can run at a time, wherever it was started from. The running copy holds a file lock; any other copy exits straight away.
 
 ### Safe Quit
 
-Quitting Crackinate (Cmd+Q or menu → Quit) releases all assertions and resets `pmset disablesleep` to 0. Screen sleep assertions are automatically released by macOS if the app crashes.
+Quitting Crackinate releases all assertions and resets `pmset disablesleep` to 0. If that fails, the app keeps showing lid-close prevention as on, notifies you, and retries every 30 seconds or at next launch.
+
+After a crash, macOS releases the screen assertion itself. Lid-close prevention outlives the app, so the next launch resumes it with its original end time, or turns it off if that has passed.
 
 ## Development
 
@@ -163,7 +165,9 @@ Crackinate/
 ├── Info.plist
 ├── Managers/
 │   ├── KeepAwakeManager.swift   # Core sleep prevention engine
-│   ├── TimerManager.swift       # Countdown timers
+│   ├── PmsetController.swift    # Reads and sets pmset disablesleep
+│   ├── InstanceLock.swift       # Allows one running copy
+│   ├── TimerManager.swift       # One countdown per mode
 │   ├── ThermalMonitor.swift     # Thermal safety
 │   ├── PowerMonitor.swift       # AC/battery detection
 │   ├── LidDetector.swift        # Lid state via IORegistry
@@ -180,13 +184,14 @@ Crackinate/
 │   └── CountdownDisplay.swift
 ├── CLI/
 │   ├── main.swift               # CLI command routing
-│   └── Helpers.swift            # parseDuration, getStatus, hints
-├── CrackinateTests/             # 71 app unit tests
-├── CLITests/                    # 16 CLI unit tests
+│   └── Helpers.swift            # Talks to the app, checks the result
+├── CrackinateTests/             # App unit tests
+├── CLITests/                    # CLI unit tests
 ├── scripts/
+│   ├── common.sh                # Shared: stops the app and restores sleep
 │   ├── install.sh               # One-command build + install
 │   └── uninstall.sh             # Complete removal
-├── docs/                        # User Guide, Developer Guide, planning docs
+├── docs/                        # User Guide, Developer Guide, feature spec
 ├── Package.swift
 └── Makefile
 ```
@@ -197,40 +202,30 @@ Crackinate/
 make build          # Debug build
 make app            # Release .app bundle
 make clean          # Remove build artifacts
-swift test          # Run all tests (requires Xcode)
+make test           # Run all tests (requires Xcode)
 ```
 
 To run tests, ensure `xcode-select` points to Xcode:
 
 ```bash
 sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-swift test  # 87 tests, all passing
+swift test
 ```
 
-### Current Status
-
-✅ All 9 phases complete — P0 through P9
-✅ 87 unit tests, all passing
-✅ Zero build warnings
-✅ Single-instance guard
-✅ Live timer picker sync with Settings
-✅ CLI companion with setup hints
-✅ Display dimming on lid close
+Tests use fakes for pmset, settings and the LaunchAgent, so they never change your Mac.
 
 ## Documentation
 
 - [User Guide](docs/UserGuide.md) — How to use Crackinate
 - [Developer Guide](docs/DeveloperGuide.md) — Architecture, design decisions, contributing
 - [Feature Spec](docs/features.md) — Full feature specification
-- [API Reference](docs/research-apis.md) — macOS API catalog
-- [Architecture Research](docs/research-architecture.md) — Technology recommendations
-- [Execution Plan](docs/EXECUTION_PLAN.md) — Phase-by-phase build plan
+- [Archive](docs/archive/) — Original research and planning notes
 
 ## License
 
-MIT — see LICENSE file.
+No license has been chosen yet, so all rights are reserved.
 
 ## Credits
 
-Built with Swift 6, AppKit, SwiftUI, and IOKit.
+Built with Swift, AppKit, SwiftUI, and IOKit.
 Inspired by Amphetamine, Caffeine, and SleepOff.
