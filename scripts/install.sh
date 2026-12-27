@@ -20,12 +20,13 @@ ok "Installed ${APP_PATH}"
 rm -rf "$BUNDLE"
 
 CLI_SRC="${APP_PATH}/Contents/MacOS/CrackinateCLI"
-if cmp -s "$CLI_SRC" "$CLI_DEST"; then
-    ok "CLI is already up to date"
-elif sudo mkdir -p "$(dirname "$CLI_DEST")" && sudo install -m 755 "$CLI_SRC" "$CLI_DEST"; then
-    ok "Installed ${CLI_DEST}"
+# A link, so the command always matches the installed app.
+if [ "$(readlink "$CLI_DEST" 2>/dev/null)" = "$CLI_SRC" ]; then
+    ok "CLI is already linked"
+elif sudo mkdir -p "$(dirname "$CLI_DEST")" && sudo ln -sf "$CLI_SRC" "$CLI_DEST"; then
+    ok "Linked ${CLI_DEST}"
 else
-    warn "CLI not installed. To add it later: make install-cli"
+    warn "CLI not linked. To do it later: sudo ln -sf ${CLI_SRC} ${CLI_DEST}"
 fi
 
 # With Launch at Login on, start through launchd so crash restart works straight away.

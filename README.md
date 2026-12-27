@@ -41,7 +41,7 @@ open .build/release/Crackinate.app
 ./scripts/install.sh
 ```
 
-This builds the app, replaces any previous version in `/Applications`, and installs the CLI to `/usr/local/bin/crackinate`. Your settings and the one-time lid-close setup are kept. If the build fails, the installed version isn't touched.
+This builds the app, replaces any previous version in `/Applications`, and links the CLI at `/usr/local/bin/crackinate`. Your settings and the one-time lid-close setup are kept. If the build fails, the installed version isn't touched.
 
 ### Uninstall
 
@@ -59,11 +59,7 @@ open -a Xcode Package.swift
 
 ### CLI Companion
 
-The CLI installs automatically with `./scripts/install.sh`, or manually:
-
-```bash
-make install-cli   # installs to /usr/local/bin/crackinate
-```
+`./scripts/install.sh` links `/usr/local/bin/crackinate` to the CLI inside the installed app, so the two always match.
 
 ```bash
 crackinate activate           # Turn ON screen + lid

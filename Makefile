@@ -11,7 +11,7 @@ MACOS_DIR    := $(APP_BUNDLE)/Contents/MacOS
 # "-" is an ad-hoc signature. Set to a Developer ID to sign for distribution.
 SIGN_ID      ?= -
 
-.PHONY: all build release app clean run test open install-cli
+.PHONY: all build release app clean run test open
 
 all: app
 
@@ -41,11 +41,6 @@ run: build
 # Tests use fakes: they never change sleep settings, sudoers or LaunchAgents
 test:
 	swift test
-
-# Install CLI to /usr/local/bin as 'crackinate'
-install-cli: app
-	sudo mkdir -p /usr/local/bin
-	sudo install -m 755 $(MACOS_DIR)/$(CLI_NAME) /usr/local/bin/crackinate
 
 # Open release app
 open: app

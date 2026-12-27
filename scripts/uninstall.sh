@@ -9,7 +9,7 @@ stop_app
 
 FAILED=0
 remove() {
-    [ -e "$1" ] || return 0
+    [ -e "$1" ] || [ -L "$1" ] || return 0
     if rm -rf "$1" 2>/dev/null || sudo rm -rf "$1"; then
         ok "Removed $1"
     else
